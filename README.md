@@ -32,7 +32,7 @@ M3 Ultra with one Strix Halo, 64 generated tokens, MTP on:
 | Qwen3.8 27B | 65,536 | 831 | 66 |
 | Qwen3.8 Flash-Next | 65,536 | 2,187 | — |
 
-Inkling 2 Mini on oMLX 0.8.4, 512 generated tokens:
+Inkling 2 Mini on oMLX 0.8.4, 512 generated tokens (the [pi build](https://huggingface.co/audiohacking/Inkling-2-Mini-pi-oQ4e-mtp) runs at the same speed):
 
 | Prompt | M3 Ultra alone | + Strix Halo | Time to first token | Decode tok/s |
 | ---: | ---: | ---: | ---: | ---: |
@@ -99,7 +99,13 @@ make install
 - Prefill helper: the paired Halo, layer count **20 or 21** of 48. Auto works too and lands close to that.
 - MTP on. Other settings at their defaults.
 
-`Inkling-2-Mini-oQ4e-mtp` (needs the fork):
+`Inkling-2-Mini-pi-oQ4e-mtp` (needs the fork). For coding agents, use
+[audiohacking/Inkling-2-Mini-pi-oQ4e-mtp](https://huggingface.co/audiohacking/Inkling-2-Mini-pi-oQ4e-mtp): Inkling 2
+Mini with the [pi coding-agent adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted) merged in, so it
+solves tasks with fewer tool calls and tokens. oMLX cannot apply that adapter at runtime together with the helper; the
+merged build runs on both machines at full speed. The full-precision merge for other engines is
+[audiohacking/Inkling-2-Mini-pi](https://huggingface.co/audiohacking/Inkling-2-Mini-pi). The stock
+`Inkling-2-Mini-oQ4e-mtp` takes the same settings.
 
 - Prefill helper: the paired Halo, layer count **24** of 48. Auto works too and lands a little lower.
 - MTP on. Other settings at their defaults.
