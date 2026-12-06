@@ -1524,91 +1524,28 @@ for (int b0 = 0; b0 < blocks; b0 += 16) {
 }
 """
 
-# The TOPK best complete blocks of one query a wave, in block order. The
-# TOPK-th largest score is found digit by digit, counting the scores at or
-# above each candidate; equal scores are taken from the first block on.
+# The TOPK best complete blocks of one query, in block order. The TOPK-th
+# largest score is found digit by digit, counting the scores at or above each
+# candidate; equal scores are taken from the first block on. A group of NW
+# waves owns a run of items; wave w holds items [w * 32 * PER, (w + 1) * 32 *
+# PER), lane-interleaved, as keys in registers. The radix passes count from
+# the registers and add the waves' counts in LDS, and the take pass keeps item
+# order across the waves. Reading a row's scores from memory in each of the
+# thirteen passes instead was 9.3 against 2.6 ms for 4,096 rows at a 32K past.
 #
-# scores [rows, blocks] float32, not negative; first int32 [1]: tokens row 0
-# sees. sel [rows, TOPK] int32.
-_TOP_BLOCKS = r"""
-const int lane = threadIdx.x;
-const int row = blockIdx.x;
-const int complete = (first[0] + row) / RATIO;
-int* out = sel + size_t(row) * TOPK;
-if (complete <= TOPK) {
-  for (int j = lane; j < TOPK; j += 32) out[j] = j;
-  return;
-}
-const unsigned* sp =
-    reinterpret_cast<const unsigned*>(scores) + size_t(row) * scores_shape[1];
-// A score as an ordered key above zero; zero past the complete blocks.
-#define FN_KEY(i) ((i) < complete ? (sp[i] & 0x7fffffffu) + 1u : 0u)
-unsigned edge = 0;
-for (int shift = 30; shift >= 0; shift -= 3) {
-  unsigned at[7];
-  int count[7];
-#pragma unroll
-  for (int d = 0; d < 7; ++d) {
-    // The top digit has two bits; a key never reaches the last value.
-    at[d] = shift == 30 && d >= 3 ? 0xffffffffu : edge + (unsigned(d + 1) << shift);
-    count[d] = 0;
-  }
-  for (int i = lane; i < complete; i += 32) {
-    const unsigned key = FN_KEY(i);
-#pragma unroll
-    for (int d = 0; d < 7; ++d) count[d] += key >= at[d];
-  }
-  int digit = 0;
-#pragma unroll
-  for (int d = 0; d < 7; ++d) digit += fn_wave_count(count[d]) >= TOPK;
-  edge += unsigned(digit) << shift;
-}
-int above = 0;
-for (int i = lane; i < complete; i += 32) above += FN_KEY(i) > edge;
-const int ties = TOPK - fn_wave_count(above);
-const unsigned below = (1u << lane) - 1u;
-int taken = 0, tied = 0;
-for (int i = lane; i - lane < complete; i += 32) {
-  const unsigned key = FN_KEY(i);
-  const unsigned equal = fn_ballot(key == edge);
-  const bool take =
-      key > edge || (key == edge && tied + __builtin_popcount(equal & below) < ties);
-  const unsigned takes = fn_ballot(take);
-  if (take) out[taken + __builtin_popcount(takes & below)] = i;
-  taken += __builtin_popcount(takes);
-  tied += __builtin_popcount(equal);
-}
-#undef FN_KEY
-"""
-
-
-# The same selection with each row's scores read once. A group of NW waves
-# owns one row; wave w holds blocks [w * 32 * PER, (w + 1) * 32 * PER),
-# lane-interleaved, as keys in registers. The radix passes count from the
-# registers and add the waves' counts in LDS, and the take pass keeps block
-# order across the waves. The one-wave kernel above reads a row's scores
-# from memory in each of its thirteen passes: 9.3 against 2.6 ms for 4,096
-# rows at a 32K past.
-_TOP_BLOCKS_HELD = r"""
+# A setup defines N_ITEMS, ITEM_KEY(i) (an ordered key above zero, zero for no
+# block), ITEM_ID(i) and out. A zero key that fills a short run is written as
+# 0x7fffffff, past every block.
+_TOP_HELD_BODY = r"""
 __shared__ int part[32][8];
 const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
 const int NW = blockDim.x >> 5;
-const int row = blockIdx.x;
-const int complete = (first[0] + row) / RATIO;
-int* out = sel + size_t(row) * TOPK;
-if (complete <= TOPK) {
-  for (int j = threadIdx.x; j < TOPK; j += blockDim.x) out[j] = j;
-  return;
-}
-const unsigned* sp =
-    reinterpret_cast<const unsigned*>(scores) + size_t(row) * scores_shape[1];
 const int base = wave * 32 * PER + lane;
 unsigned key[PER];
 #pragma unroll
 for (int j = 0; j < PER; ++j) {
   const int i = base + 32 * j;
-  // A score as an ordered key above zero; zero past the complete blocks.
-  key[j] = i < complete ? (sp[i] & 0x7fffffffu) + 1u : 0u;
+  key[j] = i < N_ITEMS ? ITEM_KEY(i) : 0u;
 }
 // Sum of one count over the group: each wave adds its lanes, then the waves.
 auto group_sum = [&](int* c, int n) {
@@ -1673,11 +1610,64 @@ for (int j = 0; j < PER; ++j) {
   const bool take =
       k > edge || (k == edge && tied + __builtin_popcount(equal & below) < ties);
   const unsigned takes = fn_ballot(take);
-  if (take) out[taken + __builtin_popcount(takes & below)] = i;
+  if (take) out[taken + __builtin_popcount(takes & below)] = k ? ITEM_ID(i) : 0x7fffffff;
   taken += __builtin_popcount(takes);
   tied += __builtin_popcount(equal);
 }
 """
+
+# scores [rows, blocks] float32, not negative; first int32 [1]: tokens row 0
+# sees. sel [rows, TOPK] int32. A group takes a row whole.
+_TOP_BLOCKS_HELD = r"""
+const int row = blockIdx.x;
+const int complete = (first[0] + row) / RATIO;
+int* out = sel + size_t(row) * TOPK;
+if (complete <= TOPK) {
+  for (int j = threadIdx.x; j < TOPK; j += blockDim.x) out[j] = j;
+  return;
+}
+const unsigned* sp =
+    reinterpret_cast<const unsigned*>(scores) + size_t(row) * scores_shape[1];
+#define N_ITEMS complete
+#define ITEM_KEY(i) ((sp[i] & 0x7fffffffu) + 1u)
+#define ITEM_ID(i) (i)
+""" + _TOP_HELD_BODY
+
+# A row too long for one group: group s of a row takes the TOPK best of
+# blocks [s * SEG, (s + 1) * SEG). The best TOPK of a row are among the
+# segments' best. cand [rows, NSEG * TOPK] int32.
+_TOP_BLOCKS_SEGMENT = r"""
+const int row = blockIdx.x / NSEG, segment = blockIdx.x % NSEG;
+const int complete = (first[0] + row) / RATIO;
+if (complete <= TOPK) return;
+int* out = cand + (size_t(row) * NSEG + segment) * TOPK;
+const int start = segment * SEG;
+const unsigned* sp =
+    reinterpret_cast<const unsigned*>(scores) + size_t(row) * scores_shape[1];
+#define N_ITEMS SEG
+#define ITEM_KEY(i) \
+  (start + (i) < complete ? (sp[start + (i)] & 0x7fffffffu) + 1u : 0u)
+#define ITEM_ID(i) (start + (i))
+""" + _TOP_HELD_BODY
+
+# The TOPK best of a row's segment picks, which are in block order.
+_TOP_BLOCKS_MERGE = r"""
+const int row = blockIdx.x;
+const int complete = (first[0] + row) / RATIO;
+int* out = sel + size_t(row) * TOPK;
+if (complete <= TOPK) {
+  for (int j = threadIdx.x; j < TOPK; j += blockDim.x) out[j] = j;
+  return;
+}
+const unsigned* sp =
+    reinterpret_cast<const unsigned*>(scores) + size_t(row) * scores_shape[1];
+const int* picks = cand + size_t(row) * NSEG * TOPK;
+#define N_ITEMS (NSEG * TOPK)
+#define ITEM_KEY(i) \
+  (picks[i] < complete ? (sp[picks[i]] & 0x7fffffffu) + 1u : 0u)
+#define ITEM_ID(i) (picks[i])
+""" + _TOP_HELD_BODY
+
 # Scores a lane holds; a group takes up to 32 waves.
 _TOP_HELD = 64
 
@@ -1703,18 +1693,25 @@ class BlockSelection:
             source=_BLOCK_SCORES.replace("INV_SCALE", f"{float(dim) ** 0.5!r}f"),
             header=_HEADER,
         )
-        self.top = mx.fast.cuda_kernel(
-            name=f"qwen4_hip_top_blocks_{ratio}_{top_k}",
-            input_names=["scores", "first"],
-            output_names=["sel"],
-            source=_TOP_BLOCKS,
-            header=_HEADER,
-        )
         self.held = mx.fast.cuda_kernel(
             name=f"qwen4_hip_top_blocks_held_{ratio}_{top_k}",
             input_names=["scores", "first"],
             output_names=["sel"],
             source=_TOP_BLOCKS_HELD,
+            header=_HEADER,
+        )
+        self.segment = mx.fast.cuda_kernel(
+            name=f"qwen4_hip_top_blocks_segment_{ratio}_{top_k}",
+            input_names=["scores", "first"],
+            output_names=["cand"],
+            source=_TOP_BLOCKS_SEGMENT,
+            header=_HEADER,
+        )
+        self.merge = mx.fast.cuda_kernel(
+            name=f"qwen4_hip_top_blocks_merge_{ratio}_{top_k}",
+            input_names=["scores", "first", "cand"],
+            output_names=["sel"],
+            source=_TOP_BLOCKS_MERGE,
             header=_HEADER,
         )
 
@@ -1743,21 +1740,35 @@ class BlockSelection:
             self.block_scores(index_queries, pooled),
             mx.array([first_visible], dtype=mx.int32),
         ]
+        held = [("RATIO", self.ratio), ("TOPK", self.top_k), ("PER", _TOP_HELD)]
         waves = -(-blocks // (32 * _TOP_HELD))
         if waves <= 32:
             return self.held(
                 inputs=inputs,
-                template=[("RATIO", self.ratio), ("TOPK", self.top_k), ("PER", _TOP_HELD)],
+                template=held,
                 grid=(rows * 32 * waves, 1, 1),
                 threadgroup=(32 * waves, 1, 1),
                 output_shapes=[(rows, self.top_k)],
                 output_dtypes=[mx.int32],
             )[0]
-        return self.top(
+        # One group holds 32 waves of scores: longer rows go by segments.
+        size = 32 * 32 * _TOP_HELD
+        segments = -(-blocks // size)
+        template = [*held, ("NSEG", segments)]
+        picks = self.segment(
             inputs=inputs,
-            template=[("RATIO", self.ratio), ("TOPK", self.top_k)],
-            grid=(rows * 32, 1, 1),
-            threadgroup=(32, 1, 1),
+            template=[*template, ("SEG", size)],
+            grid=(rows * segments * 32 * 32, 1, 1),
+            threadgroup=(32 * 32, 1, 1),
+            output_shapes=[(rows, segments * self.top_k)],
+            output_dtypes=[mx.int32],
+        )[0]
+        waves = -(-segments * self.top_k // (32 * _TOP_HELD))
+        return self.merge(
+            inputs=[*inputs, picks],
+            template=template,
+            grid=(rows * 32 * waves, 1, 1),
+            threadgroup=(32 * waves, 1, 1),
             output_shapes=[(rows, self.top_k)],
             output_dtypes=[mx.int32],
         )[0]
