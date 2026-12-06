@@ -7,7 +7,7 @@ A prefill accelerator for AMD Strix Halo that pairs with oMLX as a CUDA helper.
 
 oMLX can hand the front of a long prompt to a second machine while the Mac keeps decode, the KV cache, and the API. The oMLX 0.8.0 release does this with a DGX Spark or RTX A6000 GPUs. This helper puts a Strix Halo (Radeon 8060S, gfx1151) in the same seat. It speaks the same discovery, pairing, control, and data protocol, so the oMLX Cluster tab works with it as is.
 
-Status: alpha. Qwen3.8 27B, Qwen3.8 Flash-Next and Inkling 2 have optimized kernels on the Radeon; the other families run on portable ops.
+Status: alpha. Qwen3.8 27B, Qwen3.8 Flash-Next, Qwen4-35B-A3B and Inkling 2 have optimized kernels on the Radeon; the other families run on portable ops.
 
 ## Results
 
@@ -118,6 +118,7 @@ The same families and contract versions as the CUDA helper.
 | --- | --- | --- |
 | Qwen3.8 27B | `qwen3_5` | Optimized kernels |
 | Qwen3.8 Flash-Next | `qwen4_exp` | Optimized kernels |
+| Qwen4-35B-A3B | `qwen4_moe` | Optimized kernels (the Flash-Next ones) |
 | MiniMax M3 / M3.1 | `minimax_m3_vl` | Portable ops |
 | GLM-5.3 Flash | `glm5_next` | Portable ops |
 | DeepSeek V4.1 | `deepseek_v41` | Portable ops |
