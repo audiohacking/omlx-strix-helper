@@ -425,10 +425,8 @@ class StageServer:
                 earlier(state, below)
         capture = None
         if own and job.capture:
-            wanted = [i for i in job.capture["layers"] if i >= stage.first]
-            capture = (
-                {"layers": wanted, "from": job.capture["from"]} if wanted else None
-            )
+            # A family may tap a layer from the next one, in this stage.
+            capture = job.capture
         start, use, rise, ahead = 0, self._opening, 0, 0
         for index, size in enumerate(job.chunks):
             waited = time.perf_counter()

@@ -146,17 +146,26 @@ class Stage:
         tokens: mx.array,
         h: mx.array | None,
         inputs: Arrays | None,
-    ) -> tuple[mx.array, dict[str, mx.array]]:
-        """Run the job's layers; ``inputs`` is None only for a warm-up chunk."""
+        keep: dict[int, int] | None = None,
+    ) -> tuple[mx.array, dict[str, mx.array], dict[int, mx.array]]:
+        """Run the job's layers; ``inputs`` is None only for a warm-up chunk.
+
+        ``keep`` maps a draft tap to its first row. Tap ``i`` is the mixed
+        attention input of layer ``i + 1``, as the host model forward takes it.
+        """
         if h is None:
             h = mx.tile(self._embed(tokens)[None], (1, 1, self.streams))
         state: dict[str, mx.array] = {}
+        kept: dict[int, mx.array] = {}
         for j, cache in enumerate(job):
             layer, index = self.layers[j], self.first + j
             rows = None
             if layer.ple is not None and inputs is not None:
                 rows = ple_rows(inputs, f"p{index}.", tokens.shape[0])
-            h = layer(h, tokens, rows, cache)
+            sink = [] if keep and index - 1 in keep else None
+            h = layer(h, tokens, rows, cache, sink)
+            if sink:
+                kept[index - 1] = sink[0][:, keep[index - 1] :]
             if isinstance(cache, QSACache):
                 state.update(
                     {f"{index}.{s}": a for s, a in zip(_QSA_SLOTS, cache.appended)}
@@ -166,8 +175,10 @@ class Stage:
                     {f"{index}.{s}": a for s, a in enumerate(cache) if a is not None}
                 )
             # Bound the lazy graph (and its temporaries) to one layer.
-            mx.eval(h, *state.values(), *(cache.arrays() if layer.qsa else ()))
-        return h, state
+            mx.eval(
+                h, *state.values(), *kept.values(), *(cache.arrays() if layer.qsa else ())
+            )
+        return h, state, kept
 
     def enable_kernels(self) -> None:
         """Take the kernels whose results match the plain-ops reference.
@@ -207,11 +218,16 @@ class Stage:
         following: int,
         capture: dict | None,
     ) -> tuple[Arrays, Arrays]:
-        # The host adapter of this family captures no layer outputs.
         h = None if boundary is None else from_host(boundary["h"])
         ids = mx.array(np.asarray(tokens, dtype=np.int32))
-        h, state = self._forward(job, ids, h, inputs)
-        return {"h": to_host(h)}, {name: to_host(a) for name, a in state.items()}
+        keep = None
+        if capture and start + ids.shape[0] > capture["from"]:
+            row = max(0, capture["from"] - start)
+            keep = {i: row for i in capture["layers"]}
+        h, state, kept = self._forward(job, ids, h, inputs, keep)
+        out = {f"cap.{i}": to_host(rows) for i, rows in kept.items()}
+        out["h"] = to_host(h)
+        return out, {name: to_host(a) for name, a in state.items()}
 
 
 def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:
