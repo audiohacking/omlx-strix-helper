@@ -18,6 +18,7 @@ Prefill tok/s on a 64K-token prompt with an M3 Ultra (512 GB), oQ4e checkpoints.
 | Qwen3.8 27B | 404 | 831 | 1,062* | 1,879* |
 | Qwen3.8 Flash-Next | 1,376 | 2,187 | 2,715* | 3,928* |
 | Inkling 2 Mini | 1,433 | 2,541 | — | — |
+| Qwen4-35B-A3B | 2,765 | 3,855 | — | — |
 
 * The DGX Spark and RTX A6000 figures are from the [oMLX 0.8.0 release notes](https://github.com/jundot/omlx/releases/tag/v0.8.0)
 * The Strix Halo figures are over Thunderbolt
@@ -84,6 +85,17 @@ make install
 
 **4. Turn the helper on for a model** in its settings (Prefill helper: the paired Halo). Both machines use the same checkpoint; oMLX copies the layers the Halo needs.
 
+Qwen4-35B-A3B with the DFlash2 draft, long prompts of real source code, 512 generated tokens, the Mac idle for 5
+minutes before each run (sustained long prompts heat the M3 Ultra and slow it):
+
+| Prompt | M3 Ultra alone | + Strix Halo | Time to first token | Decode tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 65,536 | 2,765 | 3,855 | 23.7 s → 17.0 s | 118 |
+| 131,072 | 2,695 | 3,835 | 48.6 s → 34.2 s | 133 |
+| 262,144 | 2,580 | 3,702 | 101.6 s → 70.8 s | 99 |
+| 524,288 | 2,399 | 3,072 | 218.6 s → 170.7 s | 80 |
+| 1,040,000 | 1,498 | 2,330 | 694.4 s → 446.3 s | 64 |
+
 ## Recommended settings
 
 `Qwen3.8-27B-oQ4e`:
@@ -98,6 +110,12 @@ make install
 
 - Prefill helper: the paired Halo, layer count **20 or 21** of 48. Auto works too and lands close to that.
 - MTP on. Other settings at their defaults.
+
+`Qwen4-35B-A3B-oQ4e-mtp` (needs the fork for DFlash with the helper):
+
+- Prefill helper: the paired Halo, layer count **12** of 40, best from 64K to 1M tokens.
+- DFlash on with [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), MTP off
+  (oMLX runs one speculative path). Trust remote code on. Other settings at their defaults.
 
 `Inkling-2-Mini-pi-oQ4e-mtp` (needs the fork). For coding agents, use
 [audiohacking/Inkling-2-Mini-pi-oQ4e-mtp](https://huggingface.co/audiohacking/Inkling-2-Mini-pi-oQ4e-mtp): Inkling 2
