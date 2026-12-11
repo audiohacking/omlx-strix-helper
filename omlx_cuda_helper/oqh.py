@@ -142,10 +142,17 @@ def bank_gather(x: mx.array, bank: tuple, experts: mx.array) -> mx.array:
 
 
 _HEADER = """
+// A product and a sum stay two roundings, as the host's kernels round them.
+#pragma clang fp contract(off)
 __device__ inline float oqh_in(float x) { return x; }
-__device__ inline float oqh_in(__nv_bfloat16 x) { return __bfloat162float(x); }
+__device__ inline float oqh_in(hip_bfloat16 x) {
+  return __builtin_bit_cast(float, unsigned(__builtin_bit_cast(unsigned short, x)) << 16);
+}
 __device__ inline float oqh_in(__half x) { return __half2float(x); }
-__device__ inline void oqh_out(float x, __nv_bfloat16* y) { *y = __float2bfloat16(x); }
+__device__ inline void oqh_out(float x, hip_bfloat16* y) {
+  const unsigned u = __builtin_bit_cast(unsigned, x);
+  *y = __builtin_bit_cast(hip_bfloat16, (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16));
+}
 __device__ inline void oqh_out(float x, __half* y) { *y = __float2half(x); }
 __device__ inline void oqh_out(float x, float* y) { *y = x; }
 """
@@ -202,7 +209,7 @@ _ROTATE = """
     const bool up = (lane & s) != 0;
     #pragma unroll
     for (int i = 0; i < V; ++i) {
-      const float p = __shfl_xor_sync(0xffffffffu, v[i], s);
+      const float p = __shfl_xor(v[i], s);
       v[i] = up ? (p - v[i]) : (v[i] + p);
     }
   }
@@ -226,12 +233,12 @@ _NORM_ROTATE = """
   }
   __shared__ float red[32];
   #pragma unroll
-  for (int s = 16; s > 0; s >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, s);
+  for (int s = 16; s > 0; s >>= 1) ss += __shfl_xor(ss, s);
   if (lane == 0) red[warp] = ss;
   __syncthreads();
   float total = lane < int(blockDim.x >> 5) ? red[lane] : 0.0f;
   #pragma unroll
-  for (int s = 16; s > 0; s >>= 1) total += __shfl_xor_sync(0xffffffffu, total, s);
+  for (int s = 16; s > 0; s >>= 1) total += __shfl_xor(total, s);
   const float inv = 1.0f / sqrtf(total / float(D) + eps[0]);
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -257,7 +264,7 @@ _NORM_ROTATE = """
     const bool up = (lane & s) != 0;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const float q = __shfl_xor_sync(0xffffffffu, v[i], s);
+      const float q = __shfl_xor(v[i], s);
       v[i] = up ? (q - v[i]) : (v[i] + q);
     }
   }
