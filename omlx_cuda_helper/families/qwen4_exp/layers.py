@@ -16,7 +16,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from ... import checkpoint, oqh
+from ... import checkpoint, oqh, trellis
 from ...tensors import from_host, unpack
 from ...wire import HostArray
 from . import hip, kernels
@@ -446,17 +446,34 @@ class PLE:
 
 
 class MoE:
-    """Routed expert MLPs plus a gated shared expert."""
+    """Routed expert MLPs plus a gated shared expert.
+
+    Trellis-coded experts (oQh version 2) run in ``trellis.Routed`` with the
+    shared expert as one more expert, as the host's block runs them.
+    """
 
     def __init__(self, w: Weights, text: dict[str, Any]):
         self.top_k = text["num_experts_per_tok"]
         self.inner = text["moe_intermediate_size"]
         self.normalize = text.get("norm_topk_prob", True)
         self.router = w.linear("gate")
+        self.shared_scale = w.linear("shared_expert_gate")
+        self.routed = None
+        if trellis.is_trellis(w.arrays, f"{w.root}switch_mlp.gate_up_proj"):
+            self.routed = trellis.Routed(
+                *(
+                    trellis.load_experts(w.arrays, f"{w.root}switch_mlp.{name}")
+                    for name in ("gate_up_proj", "down_proj")
+                ),
+                shared=tuple(
+                    trellis.Matrix(w.arrays, f"{w.root}shared_expert.{name}")
+                    for name in ("gate_up_proj", "down_proj")
+                ),
+            )
+            return
         self.shared_gate = w.linear("shared_expert.gate_proj")
         self.shared_up = w.linear("shared_expert.up_proj")
         self.shared_down = w.linear("shared_expert.down_proj")
-        self.shared_scale = w.linear("shared_expert_gate")
         banks = w.at("switch_mlp")
         # oQh banks: (signs, block) of the rotated inputs of gate | up and down.
         self.oqh = f"gate_proj.{checkpoint.OQH_SIGNS}" in banks
@@ -518,6 +535,10 @@ class MoE:
         return *joined, w.quantization(names[0])
 
     def parameters(self) -> list[mx.array]:
+        if self.routed is not None:
+            linears = (self.router, self.shared_scale)
+            own = [a for layer in linears for a in layer.parameters()]
+            return own + self.routed.parameters()
         linears = (
             self.router,
             self.shared_gate,
@@ -536,6 +557,8 @@ class MoE:
     def enable_kernels(self) -> None:
         """Use the combine kernel if it adds expert rows like ``stacked_sum``
         and the row gather and SwiGLU kernels if they equal their ops."""
+        if self.routed is not None:
+            return
         if not kernels.available():
             self.enable_hip()
             return
@@ -578,6 +601,8 @@ class MoE:
 
         The banks are then held only in the order that kernel reads them.
         """
+        if self.routed is not None:
+            return
         dtype, width = self.router.weight.dtype, self.router.shape[1]
         if not hip.available():
             return
@@ -765,7 +790,26 @@ class MoE:
         shared = self.shared_down(nn.silu(self.shared_gate(x)) * self.shared_up(x))
         return mx.sigmoid(self.shared_scale(x)) * shared
 
+    def _trellis(self, x: mx.array) -> mx.array:
+        k = self.top_k
+        gates = mx.softmax(self.router(x), axis=-1, precise=True)
+        chosen = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+        scores = mx.take_along_axis(gates, chosen, axis=-1)
+        if self.normalize:
+            scores = scores / scores.sum(axis=-1, keepdims=True)
+        rows = x.reshape(-1, x.shape[-1])
+        gate = self.shared_scale(rows).astype(mx.float32)
+        y, inverse = self.routed(
+            rows,
+            chosen.reshape(-1, k),
+            scores.reshape(-1, k),
+            mx.sigmoid(gate).reshape(-1),
+        )
+        return trellis.combine(y, inverse, k + 1).reshape(x.shape)
+
     def __call__(self, x: mx.array) -> mx.array:
+        if self.routed is not None:
+            return self._trellis(x)
         chosen, scores = self.route(self.router(x))
         y, positions = self.experts(x, chosen)
         if self.combine_shared is not None:

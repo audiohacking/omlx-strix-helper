@@ -153,7 +153,11 @@ __device__ inline void oqh_out(float x, hip_bfloat16* y) {
   const unsigned u = __builtin_bit_cast(unsigned, x);
   *y = __builtin_bit_cast(hip_bfloat16, (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16));
 }
-__device__ inline void oqh_out(float x, __half* y) { *y = __float2half(x); }
+// The barrier keeps gfx11 from folding a product into one fp16 rounding.
+__device__ inline void oqh_out(float x, __half* y) {
+  asm volatile("" : "+v"(x));
+  *y = __float2half(x);
+}
 __device__ inline void oqh_out(float x, float* y) { *y = x; }
 """
 
