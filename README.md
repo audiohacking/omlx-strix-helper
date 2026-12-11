@@ -85,7 +85,7 @@ make install
 
 **4. Turn the helper on for a model** in its settings (Prefill helper: the paired Halo). Both machines use the same checkpoint; oMLX copies the layers the Halo needs.
 
-Qwen4-35B-A3B with the DFlash2 draft, long prompts of real source code, 512 generated tokens, the Mac idle for 5
+Qwen4-35B-A3B with the RadixArk DFlash2 draft, long prompts of real source code, 512 generated tokens, the Mac idle for 5
 minutes before each run (sustained long prompts heat the M3 Ultra and slow it):
 
 | Prompt | M3 Ultra alone | + Strix Halo | Time to first token | Decode tok/s |
@@ -114,8 +114,9 @@ minutes before each run (sustained long prompts heat the M3 Ultra and slow it):
 `Qwen4-35B-A3B-oQ4e-mtp` (needs the fork for DFlash with the helper):
 
 - Prefill helper: the paired Halo, layer count **12** of 40, best from 64K to 1M tokens.
-- DFlash on with [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), MTP off
-  (oMLX runs one speculative path). Trust remote code on. Other settings at their defaults.
+- DFlash on with [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (fine-tuned
+  for long context), draft quantization 8-bit, MTP off (oMLX runs one speculative path). Trust remote code on. Other
+  settings at their defaults.
 
 `Inkling-2-Mini-pi-oQ4e-mtp` (needs the fork). For coding agents, use
 [audiohacking/Inkling-2-Mini-pi-oQ4e-mtp](https://huggingface.co/audiohacking/Inkling-2-Mini-pi-oQ4e-mtp): Inkling 2
