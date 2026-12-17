@@ -54,7 +54,9 @@ def serve(args: argparse.Namespace) -> int:
             "control": "agent",
         }
 
-    supervisor = Supervisor(only, state.root / "run", data_port=args.data_port)
+    supervisor = Supervisor(
+        only, state.root / "run", data_port=args.data_port, idle_timeout=args.idle_timeout
+    )
     control = ControlServer(
         state,
         ModelStore(models),
@@ -160,6 +162,12 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--gpus", help="GPU indices to use, e.g. 0,1 (default: all)")
     run.add_argument("--no-mdns", action="store_true")
     run.add_argument("--pair", metavar="HOST[:PORT]", help="join this oMLX at start")
+    run.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=3600,
+        help="seconds without a prompt before the model unloads (0: never)",
+    )
     run.set_defaults(run=serve)
 
     commands.add_parser("status", help="show the pairings").set_defaults(run=status)

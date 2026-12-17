@@ -102,9 +102,12 @@ class Supervisor:
         *,
         data_port: int = 0,
         worker: list[str] | None = None,
+        idle_timeout: int = 0,
     ):
         self.gpu_indices, self.run_dir = gpu_indices, run_dir
         self.data_port = data_port
+        # Seconds without a prompt before a session unloads; 0 keeps it.
+        self.idle_timeout = idle_timeout
         # The command that runs one stage; arguments are appended.
         self.worker = worker or [sys.executable, "-m", "omlx_cuda_helper.worker"]
         self._lock = threading.Lock()
@@ -271,6 +274,8 @@ class Supervisor:
             ]
             if previous_socket:
                 command += ["--upstream", f"unix:{previous_socket}"]
+            if endpoint and self.idle_timeout:
+                command += ["--idle-timeout", str(self.idle_timeout)]
             gpu = found[position]
             if gpu.get("integrated") or gpus.wsl():
                 # Kernels read managed memory slowly there; weights go to the

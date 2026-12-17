@@ -68,7 +68,7 @@ podman run -d --name omlx-helper --restart unless-stopped \
   ghcr.io/audiohacking/omlx-strix-helper
 ```
 
-Host networking lets the Cluster tab find the helper. The volume holds its identity, its pairings, the model files oMLX copies over, and the kernel cache. Arguments after the image name go to `serve`, for example `--name halo` for the name shown in the Cluster tab.
+Host networking lets the Cluster tab find the helper. The volume holds its identity, its pairings, the model files oMLX copies over, and the kernel cache. Arguments after the image name go to `serve`, for example `--name halo` for the name shown in the Cluster tab. After an hour without a prompt the helper unloads the model and frees its GPU memory; the next long prompt on the Mac loads it again (it runs on the Mac while the model loads). `--idle-timeout SECONDS` changes the hour, `0` keeps the model loaded. This needs the oMLX fork from 9658c121 on.
 
 **2. On the Mac, run oMLX.** Use the [audiohacking/omlx](https://github.com/audiohacking/omlx) fork when the cable is Thunderbolt, and for Inkling 2 Mini; stock oMLX works over 10G for the other models.
 

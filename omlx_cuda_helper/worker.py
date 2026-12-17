@@ -184,14 +184,27 @@ class StageServer:
         # What the first chunk of a job is expected to take.
         self._opening = _Use(0.0, working)
         self._session: _Session | None = None
+        # When a job last arrived or ended, and whether one runs.
+        self._last_active = time.monotonic()
+        self._busy = False
 
-    def notify_stopped(self) -> None:
-        """Tell the host this helper now serves another model, so it stays off."""
+    def idle_seconds(self) -> float:
+        """Seconds since the last job arrived or ended; 0 while one waits or runs."""
+        session = self._session
+        if self._busy or (session is not None and session.jobs):
+            return 0.0
+        return time.monotonic() - self._last_active
+
+    def notify_stopped(self, idle: bool = False) -> None:
+        """Tell the host why this helper stops: it unloads after ``idle``
+        (the host wakes it for a later prompt), else it now serves another
+        model (the host stays off)."""
         session = self._session
         if session is None or session.closed:
             return
         sent = threading.Event()
-        session.outbox.put(({"op": "stopped", "replaced": True}, None))
+        reason = {"idle": True} if idle else {"replaced": True}
+        session.outbox.put(({"op": "stopped", **reason}, None))
         session.outbox.put(("flush", sent))
         sent.wait(2.0)
 
@@ -226,7 +239,12 @@ class StageServer:
                 job = self._next_job(session)
                 if job is None:
                     break
-                self._run_job(session, job)
+                self._busy = True
+                try:
+                    self._run_job(session, job)
+                finally:
+                    self._busy = False
+                    self._last_active = time.monotonic()
         finally:
             session.outbox.put(None)
             sender.join(timeout=30)
@@ -239,6 +257,7 @@ class StageServer:
                 op = meta.get("op")
                 with session.changed:
                     if op == "job":
+                        self._last_active = time.monotonic()
                         job = self._accept_job(meta, arrays)
                         session.jobs.append(job)
                         session.by_id[job.job_id] = job
@@ -567,6 +586,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--weights-on-gpu", action="store_true")
     parser.add_argument("--packed-weights", action="store_true")
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=0,
+        help="seconds without a job before this stage tells its host and exits",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
@@ -630,6 +655,17 @@ def main(argv: list[str] | None = None) -> int:
         stop()
 
     threading.Thread(target=watch_stdin, daemon=True).start()
+
+    def unload_when_idle() -> None:
+        while True:
+            time.sleep(min(60, args.idle_timeout))
+            if server.idle_seconds() >= args.idle_timeout:
+                logger.info("no prompt for %d s: unloading", args.idle_timeout)
+                server.notify_stopped(idle=True)
+                stop()
+
+    if args.idle_timeout:
+        threading.Thread(target=unload_when_idle, daemon=True).start()
     print(READY_PREFIX + json.dumps({**hello, "port": port}), flush=True)
     server.serve(listener)
     return 0
