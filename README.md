@@ -146,7 +146,7 @@ The same families and contract versions as the CUDA helper.
 | --- | --- | --- |
 | Qwen3.8 27B | `qwen3_5` | Optimized kernels |
 | Qwen3.8 Flash-Next | `qwen4_exp` | Optimized kernels |
-| Qwen4-35B-A3B | `qwen4_moe` | Optimized kernels (the Flash-Next ones) |
+| Qwen4-35B-A3B | `qwen4_moe` | Optimized kernels (shared with Flash-Next) |
 | MiniMax M3 / M3.1 | `minimax_m3_vl` | Portable ops |
 | GLM-5.3 Flash | `glm5_next` | Portable ops |
 | DeepSeek V4.1 | `deepseek_v41` | Portable ops |
@@ -193,10 +193,10 @@ On the Radeon, every kernel is checked against the plain MLX ops when a model lo
 - **Attention**: Gufo's WMMA kernel (MIT, `gufo_attention.hip`), adapted for 24 query heads, 4 KV heads, and head dimension 256. Each layer keeps its keys and values packed for the kernel, so a new chunk only adds its own rows.
 - **Glue**: the causal conv with its norms, the output gate, and the MLP activation are one kernel each. Dense linears run on hipBLASLt.
 
-**Qwen3.8 Flash-Next**
+**Qwen3.8 Flash-Next and Qwen4-35B-A3B**
 
-- **Experts**: gate, up, and SwiGLU in one launch and down in another, computed straight from the oQ4e codes with WMMA. The expert banks are stored in the order the kernel reads them.
-- **Sparse attention**: each query row attends to its 512 selected key blocks. The block selection keeps each row's scores in registers across several waves, so its cost stays low at long contexts.
+- **Experts**: gate, up, and SwiGLU in one launch and down in another, computed straight from the oQ4e codes with WMMA. A workgroup stages up to 64 routes of one expert in LDS, and each of its waves decodes its weight rows once per step for all of them. The expert banks are stored in the order the kernel reads them. The workgroup layout follows AMD's [Loom](https://github.com/ROCm/hrx-system) Qwen4 prefill programs (Apache-2.0).
+- **Sparse attention**: each query row attends to its 512 selected key blocks. Qwen4 takes two rows at a time: their 8 query heads each fill one WMMA tile, over the union of the two rows' blocks (neighbouring rows pick most of the same blocks), merged once by a separate kernel. The block selection keeps each row's scores in registers across several waves, so its cost stays low at long contexts.
 - **Hyper-connections**: fused norm, mix, and write kernels. Each dense linear is stored in whichever layout hipBLASLt multiplies faster for its shape.
 
 **Inkling 2 Mini**
