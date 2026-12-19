@@ -952,6 +952,109 @@ for (int ogi = 0; ogi < NG; ++ogi) {
 }
 """
 
+# Up to 16 * TILES routes of one expert per workgroup, staged 64 inputs at a time in
+# LDS; each of the eight waves decodes its 16 bank rows once a step and runs
+# them over every 16-route tile. With ACT a wave holds 8 gate and the same 8
+# up rows, so a lane has both halves of its SwiGLU.
+_EXPERTS_PANEL = r"""
+constexpr int GROUPS = K / 64, PAD = 72, ROWS = TILES * 16;
+__shared__ __attribute__((aligned(16))) unsigned short panel[ROWS * PAD];
+__shared__ float rowsum[ROWS];
+const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+const int sub = lane & 15, half = lane >> 4;
+const int e = blockIdx.z;
+const int begin = offsets[e], end = offsets[e + 1];
+const int r0 = begin + blockIdx.x * ROWS;
+if (r0 >= end) return;
+const int live = end - r0 < ROWS ? end - r0 : ROWS;
+const int frags = (live + 15) / 16;
+// The bank row of this lane's operand, and of each of its 8 output rows.
+const int base = ACT ? blockIdx.y * 64 + wave * 8 : blockIdx.y * 128 + wave * 16;
+const int mine = ACT ? (sub < 8 ? base + sub : N / 2 + base + sub - 8) : base + sub;
+int out_row[8];
+#pragma unroll
+for (int i = 0; i < 8; ++i) {
+  const int m = 2 * i + half;
+  out_row[i] = ACT ? (m < 8 ? base + m : N / 2 + base + m - 8) : base + m;
+}
+const unsigned* wp = w + ((size_t(e) * (N / 16) + mine / 16) * (K / 16)) * 32 + (mine % 16) * 2;
+int rid[ROWS / 32];
+#pragma unroll
+for (int j = 0; j < ROWS / 32; ++j) {
+  const int row = (t + 256 * j) >> 3;
+  const int at = r0 + (row < live ? row : live - 1);
+  rid[j] = GATHER ? (int)src[at] : at;
+}
+v8f acc[TILES];
+#pragma unroll
+for (int f = 0; f < TILES; ++f) acc[f] = (v8f){};
+
+for (int g = 0; g < GROUPS; ++g) {
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < ROWS / 32; ++j) {
+    const int v = t + 256 * j, row = v >> 3, col = (v & 7) * 8;
+    v4u raw = (v4u){};
+    if (row < live) raw = *reinterpret_cast<const v4u_any*>(x + size_t(rid[j]) * K + g * 64 + col);
+    *reinterpret_cast<v4u*>(panel + row * PAD + col) = raw;
+    // The eight lanes of a row add its group sum.
+    float s = 0.0f;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) s += fn_float(raw[d] & 0xffffu) + fn_float(raw[d] >> 16);
+    s += __shfl_xor(s, 1);
+    s += __shfl_xor(s, 2);
+    s += __shfl_xor(s, 4);
+    if ((v & 7) == 0) rowsum[row] = s;
+  }
+  v16s codes[4];
+#pragma unroll
+  for (int ks = 0; ks < 4; ++ks) codes[ks] = fn_codes(wp + (g * 4 + ks) * 32);
+  float scale[8], bias[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int r = out_row[i];
+    const unsigned both = *reinterpret_cast<const unsigned*>(
+        sb + ((size_t(e) * (N / 16) + r / 16) * GROUPS + g) * 32 + (r % 16) * 2);
+    scale[i] = fn_float(both & 0xffffu);
+    bias[i] = fn_float(both >> 16);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int f = 0; f < TILES; ++f) {
+    if (f >= frags) break;
+    const unsigned short* ap = panel + (f * 16 + sub) * PAD;
+    v8f p = {};
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      union { v16s f; v4u u[2]; } a;
+      a.u[0] = *reinterpret_cast<const v4u*>(ap + ks * 16);
+      a.u[1] = *reinterpret_cast<const v4u*>(ap + ks * 16 + 8);
+      p = fn_wmma(codes[ks], a.f, p);
+    }
+    const float gs = rowsum[f * 16 + sub];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[f][i] = __builtin_fmaf(scale[i], p[i], __builtin_fmaf(bias[i], gs, acc[f][i]));
+  }
+}
+#pragma unroll
+for (int f = 0; f < TILES; ++f) {
+  const int row = f * 16 + sub;
+  if (row >= live) break;
+  unsigned short* out = reinterpret_cast<unsigned short*>(y) + size_t(r0 + row) * (ACT ? N / 2 : N);
+#pragma unroll
+  for (int i = 0; i < (ACT ? 4 : 8); ++i) {
+    float v = acc[f][i];
+    if (ACT) {
+      const float gate = fn_float(fn_bf16(v));
+      const float sig = fn_float(fn_bf16(1.0f / (1.0f + expf(-gate))));
+      const float silu = fn_float(fn_bf16(gate * sig));
+      v = silu * fn_float(fn_bf16(acc[f][i + 4]));
+    }
+    out[out_row[i]] = (unsigned short)fn_bf16(v);
+  }
+}
+"""
+
 # Route tiles and column tiles of a wave: the fastest that keeps its sums in
 # registers.
 _EXPERT_TILES = (3, 2)
@@ -1112,6 +1215,40 @@ def _expert_tight_down(x, codes, both, high, offsets, src, inputs, width, count)
     )[0]
 
 
+_PANEL: dict = {}
+
+
+def _expert_panel(x, codes, both, offsets, src, inputs, width, count, act, tiles=4):
+    kernel = _PANEL.get((act, tiles))
+    if kernel is None:
+        kernel = _PANEL[act, tiles] = mx.fast.cuda_kernel(
+            name=f"qwen4_hip_experts_panel_{int(act)}",
+            input_names=["x", "w", "sb", "offsets", "src"],
+            output_names=["y"],
+            source=_EXPERTS_PANEL,
+            header=_HEADER,
+            shared_memory=16 * tiles * (72 * 2 + 4),
+        )
+    routes = x.shape[0] if src is None else src.shape[0]
+    span = mx.max(offsets[1:] - offsets[:-1])
+    rows = 16 * tiles
+    panels = max(1, min((int(span.item()) + rows - 1) // rows, (routes + rows - 1) // rows))
+    return kernel(
+        inputs=[x, codes, both, offsets, offsets if src is None else src],
+        template=[
+            ("K", inputs),
+            ("N", width),
+            ("ACT", int(act)),
+            ("GATHER", int(src is not None)),
+            ("TILES", tiles),
+        ],
+        grid=(panels * 256, width // 128, count),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(routes, width // 2 if act else width)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
 def expert_gemm(
     x: mx.array,
     bank: tuple[mx.array, mx.array],
@@ -1134,6 +1271,13 @@ def expert_gemm(
     rows, inputs = x.shape
     routes = rows if src is None else src.shape[0]
     tm, tn = tiles or _EXPERT_TILES
+    if (
+        tiles is None
+        and high is None
+        and inputs == both.shape[2] * 64
+        and width % 128 == 0
+    ):
+        return _expert_panel(x, codes, both, offsets, src, inputs, width, count, act)
     # One wave owns two gate groups, or four down groups. The older tile loop
     # re-reads the activation once per column and loses to this on gfx1151.
     if tiles is None and inputs % 64 == 0 and act and width % 32 == 0:
