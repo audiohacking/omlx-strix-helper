@@ -102,6 +102,28 @@ __device__ __forceinline__ v16s fn_codes(const unsigned* p) {
   }
   return c.f;
 }
+// 5-bit codes: the low four bits as fn_codes reads them, bit j of ``hb``
+// the fifth bit of code j.
+__device__ __forceinline__ v16s fn_codes5(const unsigned* p, unsigned hb) {
+  union { v16s f; unsigned u[8]; } c;
+#pragma unroll
+  for (int word = 0; word < 2; ++word) {
+    // Each nibble in a byte of its own, so a code converts in one
+    // v_cvt_f32_ubyte, and one permute packs the bf16 halves of two floats
+    // (small integers, exact either way).
+    const unsigned x = p[word];
+    const unsigned lo = x & 0x0f0f0f0fu, hi = (x >> 4) & 0x0f0f0f0fu;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+      const int j = 8 * word + 2 * d;
+      const float low = (float)(((lo >> (8 * d)) & 0xffu) | (((hb >> j) & 1u) << 4));
+      const float high = (float)(((hi >> (8 * d)) & 0xffu) | (((hb >> (j + 1)) & 1u) << 4));
+      c.u[4 * word + d] = __builtin_amdgcn_perm(
+          __builtin_bit_cast(unsigned, high), __builtin_bit_cast(unsigned, low), 0x07060302u);
+    }
+  }
+  return c.f;
+}
 __device__ __forceinline__ float fn_lane(float x, int lane) {
   return __builtin_bit_cast(
       float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, x), lane));
@@ -861,7 +883,7 @@ for (int ogi = 0; ogi < NG; ++ogi) {
 # Down projection: one wave, four output groups, the short K streamed once.
 _EXPERTS_TIGHT_DOWN = r"""
 __shared__ float rowsum[16];
-constexpr int GROUPS = K / 64;
+constexpr int GROUPS = K / GS, KS = GS / 16;
 constexpr int NG = 4;
 const int sub = threadIdx.x & 15, half = threadIdx.x >> 4;
 const int og0 = blockIdx.y * NG;
@@ -874,18 +896,20 @@ const int live = row < end ? row : end - 1;
 const int id = GATHER ? (int)src[live] : live;
 v8f acc[NG];
 const unsigned* wc[NG];
+const unsigned short* hc[NG];
 #pragma unroll
 for (int ogi = 0; ogi < NG; ++ogi) {
   acc[ogi] = {};
   wc[ogi] = w + ((size_t(e) * (N / 16) + og0 + ogi) * (K / 16)) * 32 + sub * 2;
+  hc[ogi] = hb + ((size_t(e) * (N / 16) + og0 + ogi) * (K / 16)) * 16 + sub;
 }
 const hip_bfloat16* xp = x + (size_t)id * K;
 for (int g = 0; g < GROUPS; ++g) {
-  v16s a[4];
+  v16s a[KS];
   float mine = 0.0f;
 #pragma unroll
-  for (int ks = 0; ks < 4; ++ks) {
-    a[ks] = fn_load16(xp + g * 64 + ks * 16);
+  for (int ks = 0; ks < KS; ++ks) {
+    a[ks] = fn_load16(xp + g * GS + ks * 16);
     // The group sum of the row, added as the gate kernel adds it.
 #pragma unroll
     for (int d = 0; d < 8; ++d)
@@ -900,8 +924,14 @@ for (int g = 0; g < GROUPS; ++g) {
   for (int ogi = 0; ogi < NG; ++ogi) {
     v8f p = {};
 #pragma unroll
-    for (int ks = 0; ks < 4; ++ks)
-      p = fn_wmma(a[ks], fn_codes(wc[ogi] + (g * 4 + ks) * 32), p);
+    for (int ks = 0; ks < KS; ++ks) {
+      const int step = g * KS + ks;
+      if constexpr (HB) {
+        p = fn_wmma(a[ks], fn_codes5(wc[ogi] + step * 32, hc[ogi][step * 16]), p);
+      } else {
+        p = fn_wmma(a[ks], fn_codes(wc[ogi] + step * 32), p);
+      }
+    }
     const unsigned both = *reinterpret_cast<const unsigned*>(
         sb + ((size_t(e) * (N / 16) + og0 + ogi) * GROUPS + g) * 32 + sub * 2);
     const float scale = fn_float(both & 0xffffu), bias = fn_float(both >> 16);
@@ -928,41 +958,82 @@ _EXPERT_TILES = (3, 2)
 _EXPERT_KERNELS: dict = {}
 
 
-def expert_gemm_fits(bank: tuple, width: int, act: bool = False) -> bool:
-    """Whether ``expert_gemm`` covers a packed expert bank and input width."""
+def expert_gemm_fits(
+    bank: tuple, width: int, act: bool = False, oqh: bool = False
+) -> bool:
+    """Whether ``expert_gemm`` covers a packed expert bank and input width.
+
+    oQh banks (4- or 5-bit, groups of 64 or 128) take the kernel without the
+    SwiGLU: the host rotates their activation between the two products.
+    """
     weight, scales, biases, quant = bank
-    if scales is None or biases is None or not quant or quant.get("oqh"):
+    if scales is None or biases is None or not quant or bool(quant.get("oqh")) != oqh:
         return False
+    if oqh and act:
+        return False
+    bits, group = quant.get("bits"), quant.get("group_size")
+    formats = {4: (64, 128), 5: (64, 128)} if oqh else {4: (64,)}
     columns = weight.shape[1] // 2 if act else weight.shape[1]
     tiles = _EXPERT_TILES[1] // 2 if act else _EXPERT_TILES[1]
     if tiles < 1:
         return False
     return (
-        quant.get("bits") == 4
-        and quant.get("group_size") == 64
+        group in formats.get(bits, ())
         and quant.get("mode", "affine") == "affine"
         and weight.dtype == mx.uint32
         and scales.dtype == mx.bfloat16
         and biases.dtype == mx.bfloat16
-        and width % 64 == 0
+        and width % group == 0
         and weight.shape[1] % 2 == 0
         and columns % (16 * tiles) == 0
     )
 
 
-def expert_bank(bank: tuple) -> tuple[mx.array, mx.array]:
-    """(codes, scales and biases) of a bank in the order a wave reads them.
+def _codes(weight: mx.array, bits: int, inputs: int) -> mx.array:
+    """The integer codes [.., N, K] of a bank packed ``bits`` wide, LSB first."""
+    words = weight.astype(mx.uint32)
+    if bits == 4:
+        shifts = mx.arange(0, 32, 4, dtype=mx.uint32)
+        return ((words[..., None] >> shifts) & 15).reshape(*weight.shape[:-1], inputs)
+    # A contiguous bit stream: code j at bit bits * j.
+    start = mx.arange(inputs, dtype=mx.uint32) * bits
+    word, shift = start // 32, start % 32
+    low = mx.take(words, word, axis=-1) >> shift
+    spill = mx.take(words, mx.minimum(word + 1, weight.shape[-1] - 1), axis=-1)
+    high = mx.where(shift + bits > 32, spill << (32 - shift), 0)
+    return (low | high) & ((1 << bits) - 1)
 
-    Codes [E, N / 16, K / 16, 16, 2] and (scale, bias) [E, N / 16, K / 64, 16, 2]:
-    what the 16 lanes of a column tile take in one step lies together.
+
+def expert_bank(bank: tuple) -> tuple[mx.array, ...]:
+    """(codes, scales and biases[, high bits]) of a bank in the order a wave reads them.
+
+    Codes [E, N / 16, K / 16, 16, 2] hold four bits a weight, (scale, bias)
+    [E, N / 16, K / group, 16, 2]: what the 16 lanes of a column tile take in
+    one step lies together. A 5-bit bank adds the fifth bits [E, N / 16,
+    K / 16, 16] uint16, bit j for the j-th code of the step.
     """
-    weight, scales, biases, _ = bank
-    count, width, words = weight.shape
-    codes = weight.reshape(count, width // 16, 16, words // 2, 2)
+    weight, scales, biases, quant = bank
+    count, width = weight.shape[:2]
+    bits = quant.get("bits")
+    inputs = weight.shape[2] * 32 // bits
+    order = (0, 1, 3, 2, 4)
     both = mx.stack([scales, biases], axis=-1)
     both = both.reshape(count, width // 16, 16, scales.shape[-1], 2)
-    order = (0, 1, 3, 2, 4)
-    return mx.contiguous(codes.transpose(order)), mx.contiguous(both.transpose(order))
+    both = mx.contiguous(both.transpose(order))
+    if bits == 4:
+        codes = weight.reshape(count, width // 16, 16, inputs // 16, 2)
+        return mx.contiguous(codes.transpose(order)), both
+    lows, highs = [], []
+    for e in range(count):
+        c = _codes(weight[e], bits, inputs)
+        nibbles = (c & 15).reshape(width, inputs // 8, 8)
+        lows.append((nibbles << mx.arange(0, 32, 4, dtype=mx.uint32)).sum(-1).astype(mx.uint32))
+        fifth = (c >> 4).reshape(width // 16, 16, inputs // 16, 16)
+        highs.append((fifth << mx.arange(16, dtype=mx.uint32)).sum(-1).astype(mx.uint16))
+        mx.eval(lows[-1], highs[-1])
+    low = mx.stack(lows).reshape(count, width // 16, 16, inputs // 16, 2)
+    high = mx.stack(highs).transpose(0, 1, 3, 2)
+    return mx.contiguous(low.transpose(order)), both, mx.contiguous(high)
 
 
 def _tight_tiles(offsets, routes: int) -> int:
@@ -974,6 +1045,8 @@ def _tight_tiles(offsets, routes: int) -> int:
 
 _TIGHT_GATE = None
 _TIGHT_DOWN = None
+# The fifth-bit input of a 4-bit bank, never read.
+_NO_HIGH = mx.zeros((1,), mx.uint16)
 
 
 def _expert_tight_gate(x, codes, both, offsets, src, inputs, width, count):
@@ -1002,12 +1075,12 @@ def _expert_tight_gate(x, codes, both, offsets, src, inputs, width, count):
 
 
 
-def _expert_tight_down(x, codes, both, offsets, src, inputs, width, count):
+def _expert_tight_down(x, codes, both, high, offsets, src, inputs, width, count):
     global _TIGHT_DOWN
     if _TIGHT_DOWN is None:
         _TIGHT_DOWN = mx.fast.cuda_kernel(
             name="qwen4_hip_experts_tight_down",
-            input_names=["x", "w", "sb", "offsets", "src"],
+            input_names=["x", "w", "sb", "hb", "offsets", "src"],
             output_names=["y"],
             source=_EXPERTS_TIGHT_DOWN,
             header=_HEADER,
@@ -1017,8 +1090,21 @@ def _expert_tight_down(x, codes, both, offsets, src, inputs, width, count):
     routes = rows if src is None else src.shape[0]
     tiles = _tight_tiles(offsets, routes)
     return _TIGHT_DOWN(
-        inputs=[x, codes, both, offsets, offsets if src is None else src],
-        template=[("K", inputs), ("N", width), ("GATHER", int(src is not None))],
+        inputs=[
+            x,
+            codes,
+            both,
+            _NO_HIGH if high is None else high,
+            offsets,
+            offsets if src is None else src,
+        ],
+        template=[
+            ("K", inputs),
+            ("N", width),
+            ("GS", inputs // both.shape[2]),
+            ("HB", int(high is not None)),
+            ("GATHER", int(src is not None)),
+        ],
         grid=(tiles * 32, width // 64, count),
         threadgroup=(32, 1, 1),
         output_shapes=[(routes, width)],
@@ -1042,7 +1128,8 @@ def expert_gemm(
     are the gate and then the up projection and the result is
     [routes, N / 2] of the SwiGLU.
     """
-    codes, both = bank
+    codes, both, *rest = bank
+    high = rest[0] if rest else None
     count, width = codes.shape[0], codes.shape[1] * 16
     rows, inputs = x.shape
     routes = rows if src is None else src.shape[0]
@@ -1055,7 +1142,7 @@ def expert_gemm(
         )
     if tiles is None and inputs % 64 == 0 and not act and width % 64 == 0:
         return _expert_tight_down(
-            x, codes, both, offsets, src, inputs, width, count
+            x, codes, both, high, offsets, src, inputs, width, count
         )
     key = (tm, tn)
     kernel = _EXPERT_KERNELS.get(key)

@@ -619,10 +619,11 @@ class MoE:
             self._take_combine_shared(width, dtype)
         if (
             self.hip_banks is not None
-            or self.oqh
             or dtype != mx.bfloat16
-            or not hip.expert_gemm_fits(self.gate_up, width, act=True)
-            or not hip.expert_gemm_fits(self.down, self.inner)
+            or not hip.expert_gemm_fits(
+                self.gate_up, width, act=not self.oqh, oqh=self.oqh
+            )
+            or not hip.expert_gemm_fits(self.down, self.inner, oqh=self.oqh)
         ):
             return
         tokens, count = 256, self.gate_up[0].shape[0]
@@ -749,11 +750,17 @@ class MoE:
         # reproduces, from four routes an expert on. oQh banks take the
         # kernel at any count: gather_qmm has no form for some of them.
         if self.hip_banks is not None:
-            # Each route reads its token's row; gate, up and SwiGLU in one launch.
             gate_up, down = self.hip_banks
             src = (order // k).astype(mx.uint32)
             offsets = kernels.expert_offsets(ids, gate_up[0].shape[0])
-            hidden = hip.expert_gemm(rows, gate_up, offsets, src, act=True)
+            if self.oqh:
+                # The host rotates silu(gate) * up in float32 for down.
+                both = hip.expert_gemm(rows, gate_up, offsets, src)
+                gate, up = both[:, : self.inner], both[:, self.inner :]
+                hidden = oqh.act_rotate(gate, up, *self.down_rotation)
+            else:
+                # Each route reads its token's row; gate, up and SwiGLU in one launch.
+                hidden = hip.expert_gemm(rows, gate_up, offsets, src, act=True)
             return hip.expert_gemm(hidden, down, offsets)[:, None], mx.argsort(order)
         count = self.gate_up[0].shape[0]
         if self.expert_kernel and (self.oqh or ids.shape[0] >= 4 * count):
