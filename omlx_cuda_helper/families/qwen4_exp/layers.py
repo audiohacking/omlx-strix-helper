@@ -632,7 +632,7 @@ class MoE:
         # One expert with more routes than a wave takes at once, the others few.
         others = mx.random.randint(1, count, (1, tokens, self.top_k - 1), key=keys[1])
         chosen = mx.concatenate([mx.zeros((1, tokens, 1), mx.int32), others], -1)
-        want = self.experts(x, chosen)[0]
+        want = self.experts(x, chosen, exact=True)[0]
         self.hip_banks = (hip.expert_bank(self.gate_up), hip.expert_bank(self.down))
         got = self.experts(x, chosen)[0]
         mx.eval(want, got)
@@ -697,10 +697,17 @@ class MoE:
         return False
 
     @staticmethod
-    def _gather(x: mx.array, bank: tuple, experts: mx.array) -> mx.array:
-        """Rows [n, 1, in] through each row's expert; ``experts`` is sorted."""
+    def _gather(
+        x: mx.array, bank: tuple, experts: mx.array, exact: bool = False
+    ) -> mx.array:
+        """Rows [n, 1, in] through each row's expert; ``experts`` is sorted.
+
+        An oQh bank of other than 4 bits is rebuilt dense in bf16 (faster than
+        gather_qmm on ROCm, but each weight rounds); ``exact`` keeps the
+        affine sums, as the expert kernel's check needs them.
+        """
         weight, scales, biases, quant = bank
-        if quant is not None and quant.get("oqh"):
+        if quant is not None and quant.get("oqh") and quant["bits"] != 4 and not exact:
             return oqh.bank_gather(x, bank, experts)
         if quant is None:
             return mx.gather_mm(x, weight, rhs_indices=experts, sorted_indices=True)
@@ -736,9 +743,11 @@ class MoE:
             scores = scores / total
         return chosen, scores
 
-    def experts(self, x: mx.array, chosen: mx.array) -> tuple[mx.array, mx.array]:
+    def experts(
+        self, x: mx.array, chosen: mx.array, exact: bool = False
+    ) -> tuple[mx.array, mx.array]:
         """Expert outputs [rows * top_k, 1, hidden] sorted by expert, and the
-        row of each (token, choice) in them."""
+        row of each (token, choice) in them (``exact``: see ``_gather``)."""
         k = self.top_k
         flat = chosen.reshape(-1)
         order = mx.argsort(flat)
@@ -777,14 +786,14 @@ class MoE:
             routed = self.gather(rows, (order // k).astype(mx.uint32))[:, None]
         else:
             routed = rows[order // k][:, None]
-        both = self._gather(routed, self.gate_up, ids)
+        both = self._gather(routed, self.gate_up, ids, exact)
         if self.oqh:
             inner = both.shape[-1] // 2
             gate, up = both[..., :inner], both[..., inner:]
             hidden = oqh.act_rotate(gate, up, *self.down_rotation)
         else:
             hidden = (self.swiglu or self._swiglu)(both)
-        return self._gather(hidden, self.down, ids), mx.argsort(order)
+        return self._gather(hidden, self.down, ids, exact), mx.argsort(order)
 
     def combined(self, y: mx.array, positions: mx.array, scores: mx.array) -> mx.array:
         """Each token's expert outputs times their weights, summed."""
