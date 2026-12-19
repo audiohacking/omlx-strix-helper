@@ -319,6 +319,214 @@ for (int i = 0; i < 8; ++i) {
 # One 16-token chunk is loaded once and scored against every row; a key a row
 # did not select, or that is past that row's causal tail, scores as -inf.
 # The running output stays in registers, which fits two rows and not four.
+# The blocks of two query rows in key order, each once, with a bit for each
+# row that picked it: the rows' sorted picks and filling blocks merged by rank.
+_QSA_PAIR_BLOCKS = r"""
+constexpr int CAP = TOPK + 1;
+__shared__ int la[CAP], lb[CAP], rank[CAP], pre[CAP + 1];
+__shared__ int part[64];
+const int t = threadIdx.x;
+const int R = sel_shape[0];
+const int pair = blockIdx.x, row0 = 2 * pair;
+const bool two = row0 + 1 < R;
+int len[2];
+#pragma unroll
+for (int r = 0; r < 2; ++r) {
+  const int vis = first[0] + row0 + r;
+  const int complete = vis / RATIO;
+  const int count = complete < TOPK ? complete : TOPK;
+  len[r] = r && !two ? 0 : count + (vis > complete * RATIO ? 1 : 0);
+  int* list = r ? lb : la;
+  const int* picks = sel + size_t(row0 + r) * TOPK;
+  for (int i = t; i < len[r]; i += 64) list[i] = i < count ? picks[i] : complete;
+}
+__syncthreads();
+// a's i-th block goes to i + (b's blocks below it) - (blocks of both below
+// it); a block of both is written once, from a.
+for (int i = t; i < len[0]; i += 64) {
+  const int v = la[i];
+  int lo = 0, hi = len[1];
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (lb[mid] < v) lo = mid + 1; else hi = mid;
+  }
+  rank[i] = lo;
+  pre[i] = lo < len[1] && lb[lo] == v;
+}
+__syncthreads();
+const int span = (len[0] + 63) / 64, a0 = t * span;
+const int a1 = a0 + span < len[0] ? a0 + span : len[0];
+int s = 0;
+for (int i = a0; i < a1; ++i) s += pre[i];
+part[t] = s;
+__syncthreads();
+int before = 0;
+for (int w = 0; w < t; ++w) before += part[w];
+for (int i = a0; i < a1; ++i) {
+  const int both = pre[i];
+  pre[i] = before;
+  before += both;
+}
+if (t == 63) pre[len[0]] = before;
+__syncthreads();
+int* ub = blocks + size_t(pair) * 2 * CAP;
+unsigned char* um = masks + size_t(pair) * 2 * CAP;
+for (int i = t; i < len[0]; i += 64) {
+  const int u = i + rank[i] - pre[i];
+  ub[u] = la[i];
+  um[u] = rank[i] < len[1] && lb[rank[i]] == la[i] ? 3 : 1;
+}
+for (int j = t; j < len[1]; j += 64) {
+  const int v = lb[j];
+  int lo = 0, hi = len[0];
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (la[mid] < v) lo = mid + 1; else hi = mid;
+  }
+  if (lo < len[0] && la[lo] == v) continue;
+  const int u = j + lo - pre[lo];
+  ub[u] = v;
+  um[u] = 2;
+}
+if (t == 0) counts[pair] = len[0] + len[1] - pre[len[0]];
+"""
+
+# Two query rows of a KV head fill the 16 columns of a tile with their G = 8
+# heads each, over the union of their blocks; a key counts for a row only if
+# the row picked its block and sees the key.
+_QSA_PAIR = r"""
+constexpr int NT = D / 16;
+constexpr int NW = 2;
+constexpr int SL = NT / NW;
+constexpr int CAP = TOPK + 1;
+__shared__ float ps[NW][32][8];
+
+const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+const int sub = lane & 15, half = lane >> 4;
+const int R = q_shape[1];
+const int pair = blockIdx.x / KV, kvh = blockIdx.x % KV;
+const int row0 = 2 * pair;
+if (row0 >= R) return;
+const bool two = row0 + 1 < R;
+const int nblk = counts[pair];
+const int* ub = blocks + size_t(pair) * 2 * CAP;
+const unsigned char* um = masks + size_t(pair) * 2 * CAP;
+
+const hip_bfloat16* kh = k + size_t(kvh) * k_shape[1] * D;
+const hip_bfloat16* vh = vt + size_t(kvh) * vt_shape[1] * D * RATIO;
+const int cols = two ? 16 : G;
+const int mine = sub / G;
+const int seen = first[0] + row0 + mine;
+const hip_bfloat16* qh = q + (size_t(kvh * G + sub % G) * R + row0 + (two ? mine : 0)) * D;
+const int ks0 = wave * SL;
+v16s qr[SL];
+#pragma unroll
+for (int n = 0; n < SL; ++n) qr[n] = fn_load16(qh + (ks0 + n) * 16);
+
+float m = -FN_INF, l = 0.0f;
+v8f o[SL];
+#pragma unroll
+for (int n = 0; n < SL; ++n) o[n] = (v8f){};
+
+for (int b0 = 0; b0 < nblk; b0 += 16 / RATIO) {
+  const int j = b0 + sub / RATIO;
+  const int blk = j < nblk ? ub[j] : 0;
+  const int bits = j < nblk ? um[j] : 0;
+  const hip_bfloat16* kp = kh + (size_t(blk) * RATIO + sub % RATIO) * D;
+
+  v8f s = (v8f){};
+#pragma unroll
+  for (int n = 0; n < SL; ++n)
+    s = fn_wmma(fn_load16(kp + (ks0 + n) * 16), qr[n], s);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) ps[wave][lane][i] = s[i];
+  __syncthreads();
+  s = (v8f){};
+#pragma unroll
+  for (int w = 0; w < NW; ++w)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s[i] += ps[w][lane][i];
+
+  // Element i is key 2 i + half of this lane's column: take the other half's.
+  float sc[16];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float other = __shfl_xor(s[i], 16);
+    sc[2 * i] = half ? other : s[i];
+    sc[2 * i + 1] = half ? s[i] : other;
+  }
+  float tile_max = -FN_INF;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) {
+    // Lane e holds key e's block and row bits.
+    const int kb = __builtin_amdgcn_readlane(blk, e);
+    const int kbits = __builtin_amdgcn_readlane(bits, e);
+    const bool valid = (kbits >> mine & 1) && kb * RATIO + e % RATIO < seen;
+    sc[e] = valid ? sc[e] * INV_SQRT_D : -FN_INF;
+    tile_max = fmaxf(tile_max, sc[e]);
+  }
+  const float next = fmaxf(m, tile_max);
+  const float alpha = m == -FN_INF ? 0.0f : expf(m - next);
+  float sum = 0.0f;
+  v16s ph, pl;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) {
+    const float p = sc[e] == -FN_INF ? 0.0f : expf(sc[e] - next);
+    sum += p;
+    const unsigned high = fn_bf16(p);
+    ph[e] = (short)high;
+    pl[e] = (short)fn_bf16(p - fn_float(high));
+  }
+  l = l * alpha + sum;
+  m = next;
+
+  bool moved = false;
+  float scale[16];
+#pragma unroll
+  for (int h = 0; h < 16; ++h) {
+    scale[h] = h < cols ? fn_lane(alpha, h) : 1.0f;
+    moved = moved || scale[h] != 1.0f;
+  }
+  if (moved) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float f = half ? scale[2 * i + 1] : scale[2 * i];
+#pragma unroll
+      for (int n = 0; n < SL; ++n) o[n][i] *= f;
+    }
+  }
+
+  int keyblocks[16 / RATIO];
+#pragma unroll
+  for (int u = 0; u < 16 / RATIO; ++u)
+    keyblocks[u] = __builtin_amdgcn_readlane(blk, u * RATIO);
+#pragma unroll
+  for (int n = 0; n < SL; ++n) {
+    union { v16s f; v2u u[4]; } vf;
+#pragma unroll
+    for (int u = 0; u < 16 / RATIO; ++u)
+      vf.u[u] = *reinterpret_cast<const v2u_any*>(
+          vh + (size_t(keyblocks[u]) * D + (ks0 + n) * 16 + sub) * RATIO);
+    o[n] = fn_wmma(ph, vf.f, o[n]);
+    o[n] = fn_wmma(pl, vf.f, o[n]);
+  }
+  __syncthreads();
+}
+
+float total[16];
+#pragma unroll
+for (int h = 0; h < 16; ++h) total[h] = h < cols ? fn_lane(l, h) : 1.0f;
+#pragma unroll
+for (int i = 0; i < 8; ++i) {
+  const int col = 2 * i + half;
+  if (col >= cols) continue;
+  const float inv = half ? total[2 * i + 1] : total[2 * i];
+  hip_bfloat16* y = out + (size_t(row0 + col / G) * KV * G + kvh * G + col % G) * D + sub;
+#pragma unroll
+  for (int n = 0; n < SL; ++n) y[(ks0 + n) * 16] = hip_bfloat16(o[n][i] / inv);
+}
+"""
+
 _QSA_UNION = r"""
 constexpr int NT = D / 16;
 constexpr int NW = 4;
@@ -574,6 +782,25 @@ class SparseAttention:
             header=_HEADER,
             shared_memory=2 * 32 * 8 * 4 + 256,
         )
+        self.top_k = top_k
+        self.pair = None
+        if heads // kv_heads == 8:
+            self.pair_blocks = mx.fast.cuda_kernel(
+                name=f"qwen4_hip_qsa_pair_blocks_{ratio}_{top_k}",
+                input_names=["sel", "first"],
+                output_names=["blocks", "masks", "counts"],
+                source=_QSA_PAIR_BLOCKS,
+                header=_HEADER,
+                shared_memory=4 * (4 * (top_k + 1) + 1 + 64),
+            )
+            self.pair = mx.fast.cuda_kernel(
+                name=f"qwen4_hip_qsa_pair_{heads}_{kv_heads}_{dim}_{ratio}_{top_k}",
+                input_names=["q", "k", "vt", "blocks", "masks", "counts", "first"],
+                output_names=["out"],
+                source=_QSA_PAIR.replace("INV_SQRT_D", f"{float(dim) ** -0.5!r}f"),
+                header=_HEADER,
+                shared_memory=2 * 32 * 8 * 4,
+            )
 
     def by_block(self, values: mx.array) -> mx.array:
         """Values [KV, keys, D] as [KV, blocks, D, ratio], zero past the keys."""
@@ -613,6 +840,25 @@ class SparseAttention:
         if by_block is None:
             by_block = self.by_block(_lead(values))
         first = mx.array([first_visible], dtype=mx.int32)
+        if self.pair is not None:
+            pairs, cap = -(-rows // 2), 2 * (self.top_k + 1)
+            blocks, masks, counts = self.pair_blocks(
+                inputs=[selected, first],
+                template=[("RATIO", self.ratio), ("TOPK", self.top_k)],
+                grid=(pairs * 64, 1, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(pairs, cap), (pairs, cap), (pairs,)],
+                output_dtypes=[mx.int32, mx.uint8, mx.int32],
+            )
+            out = self.pair(
+                inputs=[_lead(queries), _lead(keys), by_block, blocks, masks, counts, first],
+                template=self.template,
+                grid=(pairs * self.kv_heads * 64, 1, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(rows, self.heads, self.dim)],
+                output_dtypes=[queries.dtype],
+            )[0]
+            return out[None]
         out = self.kernel(
             inputs=[_lead(queries), _lead(keys), by_block, selected, first],
             template=self.template,
