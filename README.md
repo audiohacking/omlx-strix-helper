@@ -96,6 +96,15 @@ minutes before each run (sustained long prompts heat the M3 Ultra and slow it):
 | 524,288 | 2,399 | 3,072 | 218.6 s → 170.7 s | 80 |
 | 1,040,000 | 1,498 | 2,330 | 694.4 s → 446.3 s | 64 |
 
+Qwen4-35B-A3B oQ4h (oQh version 1: routed experts in 4- and 5-bit codes, groups of 128, Hadamard-rotated
+inputs), DFlash2 draft, 12 of 40 layers on the Halo, 512 generated tokens, the Mac idle for 5 minutes before each run:
+
+| Prompt | M3 Ultra alone | + Strix Halo | Time to first token | Decode tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 2,827 | 2,821 | 2.9 s → 2.9 s | 145 |
+| 32,768 | 2,782 | 3,645 | 11.8 s → 9.0 s | 126 |
+| 65,536 | 2,748 | 3,831 | 23.8 s → 17.1 s | 132 |
+
 ## Recommended settings
 
 `Qwen3.8-27B-oQ4e`:
