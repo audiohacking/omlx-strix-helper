@@ -11,7 +11,7 @@ import mlx.core as mx
 from ..qwen4_exp.hip import _HEADER, available
 from ..qwen4_exp.kernels import expert_offsets
 
-__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits", "index_scores"]
+__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits", "index_scores", "sparse_attention", "sparse_fits"]
 
 
 # The Gated DeltaProduct recurrence: one lane owns one value row of a head and
@@ -393,3 +393,155 @@ def index_scores(dots: mx.array, weights: mx.array, first: int) -> mx.array:
         output_shapes=[(rows, total)],
         output_dtypes=[mx.bfloat16],
     )[0]
+
+
+# Attention of one query row over its top-k keys: the row's H = 16 heads fill
+# the 16 columns of a tile, so the single KV head's keys are read once for all
+# of them. Two waves split the head dimension and add their score slices in
+# LDS. As the host: scores from a bf16 product, a float32 softmax rounded to
+# bf16 weights, then the value product; the first pass finds each row's
+# maximum and sum, the second stages 16 value rows at a time in LDS. A key
+# counts only up to the row's position, as the host masks the top-k.
+#
+# q [H, R, D], k [T, D], v [T, D] bf16; sel [R, TOPK] int32; first int32 [1]:
+# the position of row 0. out [R, H, D] bf16.
+_SPARSE = r"""
+constexpr int NT = D / 16, NW = 2, SL = NT / NW;
+__shared__ float ps[NW][32][8];
+__shared__ __attribute__((aligned(16))) unsigned short vs[16 * D];
+const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+const int sub = lane & 15, half = lane >> 4;
+const int R = q_shape[1];
+const int row = blockIdx.x;
+if (row >= R) return;
+const int seen = first[0] + row;
+const int* picks = sel + size_t(row) * TOPK;
+const int ks0 = wave * SL;
+v16s qr[SL];
+const hip_bfloat16* qh = q + (size_t(sub) * R + row) * D;
+#pragma unroll
+for (int n = 0; n < SL; ++n) qr[n] = fn_load16(qh + (ks0 + n) * 16);
+
+// The scores of keys b0..b0+15 for this lane's head, as the host forms them:
+// a bf16 product, scaled, -inf past the row's position.
+auto scores = [&](int b0, float* sc) {
+  const int key = picks[b0 + sub];
+  const hip_bfloat16* kp = k + size_t(key) * D;
+  v8f s = (v8f){};
+#pragma unroll
+  for (int n = 0; n < SL; ++n) s = fn_wmma(fn_load16(kp + (ks0 + n) * 16), qr[n], s);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) ps[wave][lane][i] = s[i];
+  __syncthreads();
+  s = (v8f){};
+#pragma unroll
+  for (int w = 0; w < NW; ++w)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s[i] += ps[w][lane][i];
+  __syncthreads();
+  // Element i is key 2 i + half of this lane's head: take the other half's.
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float other = __shfl_xor(s[i], 16);
+    sc[2 * i] = half ? other : s[i];
+    sc[2 * i + 1] = half ? s[i] : other;
+  }
+  const int mine = key <= seen;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) {
+    const bool valid = __builtin_amdgcn_readlane(mine, e);
+    sc[e] = valid ? fn_round(sc[e]) * SCALE : -FN_INF;
+  }
+};
+
+// Pass 1: the row's maximum and the sum of its exponentials.
+float m = -FN_INF, l = 0.0f;
+for (int b0 = 0; b0 < TOPK; b0 += 16) {
+  float sc[16];
+  scores(b0, sc);
+  float tile_max = -FN_INF;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) tile_max = fmaxf(tile_max, sc[e]);
+  const float next = fmaxf(m, tile_max);
+  float sum = 0.0f;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) sum += sc[e] == -FN_INF ? 0.0f : expf(sc[e] - next);
+  l = (m == -FN_INF ? 0.0f : l * expf(m - next)) + sum;
+  m = next;
+}
+// Pass 2: weights normalized and rounded to bf16, then the value product.
+const float inv = 1.0f / l;
+v8f o[SL];
+#pragma unroll
+for (int n = 0; n < SL; ++n) o[n] = (v8f){};
+for (int b0 = 0; b0 < TOPK; b0 += 16) {
+#pragma unroll
+  for (int j = 0; j < 16 * D / 8 / 64; ++j) {
+    const int c = t + 64 * j, r = c / (D / 8), col = (c % (D / 8)) * 8;
+    *reinterpret_cast<v4u*>(vs + r * D + col) =
+        *reinterpret_cast<const v4u_any*>(v + size_t(picks[b0 + r]) * D + col);
+  }
+  float sc[16];
+  scores(b0, sc);
+  v16s pw;
+#pragma unroll
+  for (int e = 0; e < 16; ++e)
+    pw[e] = (short)fn_bf16(sc[e] == -FN_INF ? 0.0f : expf(sc[e] - m) * inv);
+#pragma unroll
+  for (int n = 0; n < SL; ++n) {
+    v16s vf;
+#pragma unroll
+    for (int e = 0; e < 16; ++e) vf[e] = (short)vs[e * D + (ks0 + n) * 16 + sub];
+    o[n] = fn_wmma(pw, vf, o[n]);
+  }
+  __syncthreads();
+}
+#pragma unroll
+for (int i = 0; i < 8; ++i) {
+  const int head = 2 * i + half;
+  hip_bfloat16* y = out + (size_t(row) * 16 + head) * D + sub;
+#pragma unroll
+  for (int n = 0; n < SL; ++n) y[(ks0 + n) * 16] = hip_bfloat16(o[n][i]);
+}
+"""
+
+_SPARSE_KERNELS: dict = {}
+
+
+def sparse_fits(heads: int, head_dim: int, v_head_dim: int, top_k: int) -> bool:
+    return heads == 16 and head_dim == v_head_dim and head_dim % 32 == 0 and top_k % 16 == 0
+
+
+def sparse_attention(
+    q: mx.array, keys: mx.array, values: mx.array, top: mx.array, first: int, scale: float
+) -> mx.array:
+    """q [1, 16, R, D] over keys and values [1, 1, T, D] at ``top`` [1, R, K]:
+    [1, 16, R, D], row r seeing keys up to ``first + r``."""
+    _, heads, rows, dim = q.shape
+    top_k = top.shape[-1]
+    key = (dim, top_k, scale)
+    kernel = _SPARSE_KERNELS.get(key)
+    if kernel is None:
+        kernel = _SPARSE_KERNELS[key] = mx.fast.cuda_kernel(
+            name="ml5_sparse_attention",
+            input_names=["q", "k", "v", "sel", "first"],
+            output_names=["out"],
+            source=_SPARSE.replace("SCALE", f"{float(scale)!r}f"),
+            header=_HEADER,
+            shared_memory=2 * 32 * 8 * 4 + 16 * dim * 2,
+        )
+    out = kernel(
+        inputs=[
+            mx.contiguous(q[0]),
+            mx.contiguous(keys[0, 0]),
+            mx.contiguous(values[0, 0]),
+            mx.contiguous(top[0]),
+            mx.array([first], mx.int32),
+        ],
+        template=[("D", dim), ("TOPK", top_k)],
+        grid=(rows * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(rows, heads, dim)],
+        output_dtypes=[q.dtype],
+    )[0]
+    return out.transpose(1, 0, 2)[None]

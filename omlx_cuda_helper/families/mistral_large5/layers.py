@@ -422,6 +422,30 @@ class Attention:
         self.q_size = cfg.heads * cfg.head_dim
         self.k_size = cfg.head_dim
         self.scale = cfg.head_dim**-0.5
+        self.fused = False
+
+    def enable_kernels(self) -> None:
+        """Take the sparse attention kernel if it gives the reference's rows."""
+        cfg = self.cfg
+        if self.indexer is not None:
+            self.indexer.enable_kernels()
+        if not (
+            kernels.available()
+            and cfg.index_top_k is not None
+            and kernels.sparse_fits(cfg.heads, cfg.head_dim, cfg.v_head_dim, cfg.index_top_k)
+        ):
+            return
+        keys = mx.random.split(mx.random.key(9), 4)
+        total, rows, top_k = cfg.index_top_k + 300, 37, cfg.index_top_k
+        q = mx.random.normal((1, cfg.heads, rows, cfg.head_dim), key=keys[0]).astype(mx.bfloat16)
+        k = mx.random.normal((1, 1, total, cfg.head_dim), key=keys[1]).astype(mx.bfloat16)
+        v = mx.random.normal((1, 1, total, cfg.head_dim), key=keys[2]).astype(mx.bfloat16)
+        # Picks past a row's position occur when a prompt starts below top_k.
+        top = mx.argsort(mx.random.uniform(shape=(1, rows, total), key=keys[3]), axis=-1)
+        top = top[..., :top_k].astype(mx.int32)
+        want = self._sparse(q, k, v, top)
+        got = kernels.sparse_attention(q, k, v, top, total - rows, self.scale)
+        self.fused = qwen4_kernels.close(got, want, "Sparse attention")
 
     def parameters(self) -> list[mx.array]:
         own = [a for lin in (self.qkv, self.out) for a in lin.parameters()]
@@ -459,7 +483,12 @@ class Attention:
         top = shared
         if self.indexer is not None:
             top = self.indexer(x, cache.index)
-        if top is not None:
+        if top is not None and self.fused:
+            total = cache.keys.shape[2]
+            out = kernels.sparse_attention(
+                q, cache.keys, cache.values, top, total - length, self.scale
+            )
+        elif top is not None:
             out = self._sparse(q, cache.keys, cache.values, top)
         else:
             out = mx.fast.scaled_dot_product_attention(
@@ -643,8 +672,8 @@ class Layer:
             self.mixer.enable_kernels()
         if isinstance(self.ffn, LatentMoE):
             self.ffn.enable_kernels()
-        if not self.linear and self.mixer.indexer is not None:
-            self.mixer.indexer.enable_kernels()
+        if not self.linear:
+            self.mixer.enable_kernels()
 
     def new_cache(self) -> GDPCache | KVCache:
         return GDPCache() if self.linear else KVCache()
