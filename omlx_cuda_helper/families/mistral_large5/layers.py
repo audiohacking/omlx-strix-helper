@@ -335,6 +335,24 @@ class Indexer:
         self.wk = w.linear("indexer.wk")
         self.weights_proj = w.linear("indexer.weights_proj")
         self.scale = (cfg.index_dim**-0.5) * (cfg.index_heads**-0.5)
+        self.fused = False
+
+    def enable_kernels(self) -> None:
+        """Take the fused score kernel if it gives the reference's scores."""
+        if not kernels.available():
+            return
+        keys = mx.random.split(mx.random.key(3), 3)
+        heads, dim = self.cfg.index_heads, self.cfg.index_dim
+        q = mx.random.normal((1, heads, 37, dim), key=keys[0]).astype(mx.bfloat16)
+        k = mx.random.normal((1, 1, 300, dim), key=keys[1]).astype(mx.bfloat16)
+        w = mx.random.normal((1, 37, heads), key=keys[2])
+        want = self._scores(q, k, w, 263, fused=False)
+        got = self._scores(q, k, w, 263, fused=True)
+        # Keys past a row are -inf in both; the rest compare as values.
+        seen = mx.isfinite(want)
+        self.fused = mx.array_equal(seen, mx.isfinite(got)).item() and qwen4_kernels.close(
+            mx.where(seen, got, 0), mx.where(seen, want, 0), "Indexer score"
+        )
 
     def parameters(self) -> list[mx.array]:
         norms = [a for a in (*self.q_norm, *self.k_norm) if a is not None]
@@ -360,19 +378,37 @@ class Indexer:
         picks = []
         for lo in range(0, length, _ROWS):
             hi = min(length, lo + _ROWS)
-            dots = (q[:, :, lo:hi] @ keys.swapaxes(-1, -2)).astype(mx.float32)
-            scores = mx.sum(
-                mx.maximum(dots, 0.0) * weights[:, lo:hi].transpose(0, 2, 1)[..., None],
-                axis=1,
-            )
-            rows = mx.arange(offset + lo, offset + hi, dtype=mx.int32)[None, :, None]
-            scores = mx.where(
-                mx.arange(total, dtype=mx.int32)[None, None, :] <= rows, scores, -mx.inf
+            scores = self._scores(
+                q[:, :, lo:hi], keys, weights[:, lo:hi], offset + lo, self.fused
             )
             top = mx.argpartition(-scores, kth=cfg.index_top_k - 1, axis=-1)
             picks.append(top[..., : cfg.index_top_k].astype(mx.int32))
             mx.eval(picks[-1])
         return picks[0] if len(picks) == 1 else mx.concatenate(picks, axis=1)
+
+    def _scores(self, q, keys, weights, first: int, fused: bool) -> mx.array:
+        """Scores [1, rows, keys] of query rows that see keys up to ``first + row``.
+
+        As the host: head dots in the input dtype, their ReLU weighted and
+        summed in float32, and a 16-bit model selects from scores rounded
+        to bf16 at the top-k sizes of the host's native selection.
+        """
+        dots = q @ keys.swapaxes(-1, -2)
+        if fused:
+            return kernels.index_scores(dots, weights, first)[None]
+        total = keys.shape[2]
+        scores = mx.sum(
+            mx.maximum(dots.astype(mx.float32), 0.0)
+            * weights.transpose(0, 2, 1)[..., None],
+            axis=1,
+        )
+        rows = mx.arange(first, first + q.shape[2], dtype=mx.int32)[None, :, None]
+        scores = mx.where(
+            mx.arange(total, dtype=mx.int32)[None, None, :] <= rows, scores, -mx.inf
+        )
+        if q.dtype in (mx.bfloat16, mx.float16) and self.cfg.index_top_k in (512, 2048):
+            scores = scores.astype(mx.bfloat16)
+        return scores
 
 
 class Attention:
@@ -607,6 +643,8 @@ class Layer:
             self.mixer.enable_kernels()
         if isinstance(self.ffn, LatentMoE):
             self.ffn.enable_kernels()
+        if not self.linear and self.mixer.indexer is not None:
+            self.mixer.indexer.enable_kernels()
 
     def new_cache(self) -> GDPCache | KVCache:
         return GDPCache() if self.linear else KVCache()

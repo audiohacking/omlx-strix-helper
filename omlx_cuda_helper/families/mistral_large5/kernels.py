@@ -11,7 +11,7 @@ import mlx.core as mx
 from ..qwen4_exp.hip import _HEADER, available
 from ..qwen4_exp.kernels import expert_offsets
 
-__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits"]
+__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits", "index_scores"]
 
 
 # The Gated DeltaProduct recurrence: one lane owns one value row of a head and
@@ -335,4 +335,61 @@ def fp4_experts(
         threadgroup=(256, 1, 1),
         output_shapes=[(routes, width)],
         output_dtypes=[x.dtype],
+    )[0]
+
+
+# Indexer scores of a step of query rows: each key's head dots (bf16, as the
+# host's matmul gives them) through ReLU, weighted by the row's head weights
+# and summed in float32, masked past the row's position, and rounded to bf16,
+# the type the host selects its top-k from. A thread takes 8 keys of a row.
+_INDEX_SCORES = """
+const int R = dots_shape[2], T = dots_shape[3];
+const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+const int groups = (T + 7) / 8;
+const int r = int(i / groups), t0 = int(i % groups) * 8;
+if (r >= R) return;
+const int last = first[0] + r;
+float acc[8] = {};
+#pragma unroll
+for (int h = 0; h < HEADS; ++h) {
+  const float weight = w[r * HEADS + h];
+  const hip_bfloat16* d = dots + (size_t(h) * R + r) * T + t0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (t0 + j < T) {
+      const float v = static_cast<float>(d[j]);
+      acc[j] += (v > 0.0f ? v : 0.0f) * weight;
+    }
+  }
+}
+hip_bfloat16* out = scores + size_t(r) * T + t0;
+#pragma unroll
+for (int j = 0; j < 8; ++j) {
+  if (t0 + j < T) out[j] = hip_bfloat16(t0 + j <= last ? acc[j] : -__builtin_inff());
+}
+"""
+
+_INDEX = None
+
+
+def index_scores(dots: mx.array, weights: mx.array, first: int) -> mx.array:
+    """bf16 scores [R, T] from head dots [1, H, R, T] bf16 and float32 head
+    weights [1, R, H]; row r sees keys up to ``first + r``."""
+    global _INDEX
+    if _INDEX is None:
+        _INDEX = mx.fast.cuda_kernel(
+            name="ml5_index_scores",
+            input_names=["dots", "w", "first"],
+            output_names=["scores"],
+            source=_INDEX_SCORES,
+        )
+    _, heads, rows, total = dots.shape
+    threads = rows * ((total + 7) // 8)
+    return _INDEX(
+        inputs=[dots, mx.contiguous(weights), mx.array([first], mx.int32)],
+        template=[("HEADS", heads)],
+        grid=(-(-threads // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, total)],
+        output_dtypes=[mx.bfloat16],
     )[0]
