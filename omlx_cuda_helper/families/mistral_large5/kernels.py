@@ -11,7 +11,7 @@ import mlx.core as mx
 from ..qwen4_exp.hip import _HEADER, available
 from ..qwen4_exp.kernels import expert_offsets
 
-__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_conv", "gdp_fits", "gdp_norm", "index_scores", "sparse_attention", "sparse_fits", "top_k", "wide_fits", "wide_read", "wide_write"]
+__all__ = ["available", "clamped_relu2", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_conv", "gdp_fits", "gdp_norm", "index_scores", "sparse_attention", "sparse_fits", "top_k", "wide_fits", "wide_read", "wide_write"]
 
 
 # The Gated DeltaProduct recurrence: one lane owns one value row of a head and
@@ -296,7 +296,7 @@ def fp4_experts(
     offsets: mx.array,
     src: mx.array | None,
     act: float | None,
-    tiles: int = 4,
+    tiles: int = 8,
 ) -> mx.array:
     """Rows of ``x`` [n, K] bf16 through each route's expert: [routes, N].
 
@@ -881,3 +881,36 @@ def gdp_norm(act: mx.array, q_heads: int, k_heads: int, head_k: int) -> tuple[mx
         output_shapes=[(1, rows, q_heads, head_k), (1, rows, k_heads, head_k)],
         output_dtypes=[mx.float32, mx.float32],
     )
+
+
+# The tanh-clamped squared ReLU as the ops round it: the clamp in float32,
+# rounded, then the square of its positive part, rounded.
+_RELU2 = r"""
+const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+if (i >= size_t(x_shape[0]) * x_shape[1] * x_shape[2]) return;
+const float c = fn_round(CLAMP * tanhf(static_cast<float>(x[i]) / CLAMP));
+const float r = c > 0.0f ? c : 0.0f;
+out[i] = hip_bfloat16(r * r);
+"""
+
+_RELU2_KERNELS: dict = {}
+
+
+def clamped_relu2(x: mx.array, clamp: float) -> mx.array:
+    """The squared ReLU of ``clamp * tanh(x / clamp)`` of a [1, L, N] bf16 array."""
+    kernel = _RELU2_KERNELS.get(clamp)
+    if kernel is None:
+        kernel = _RELU2_KERNELS[clamp] = mx.fast.cuda_kernel(
+            name="ml5_clamped_relu2",
+            input_names=["x"],
+            output_names=["out"],
+            source=_RELU2.replace("CLAMP", f"{float(clamp)!r}f"),
+            header=_HEADER,
+        )
+    return kernel(
+        inputs=[x],
+        grid=(-(-x.size // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[x.dtype],
+    )[0]

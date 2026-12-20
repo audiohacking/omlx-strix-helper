@@ -563,12 +563,23 @@ class Dense:
     def __init__(self, w: Weights, cfg: Config, prefix: str):
         self.clamp = cfg.clamp
         self.w1, self.w2 = w.linear(f"{prefix}.w1"), w.linear(f"{prefix}.w2")
+        self.act = clamped_relu2
+
+    def enable_kernels(self) -> None:
+        """Take the fused activation if it gives the ops' bits."""
+        if not kernels.available() or self.w1.dtype != mx.bfloat16:
+            return
+        x = (4 * mx.random.normal((1, 37, 512), key=mx.random.key(17))).astype(mx.bfloat16)
+        if mx.array_equal(kernels.clamped_relu2(x, self.clamp), clamped_relu2(x, self.clamp)).item():
+            self.act = kernels.clamped_relu2
+        else:
+            logger.warning("Clamped ReLU2 kernel differs from the ops; using the ops")
 
     def parameters(self) -> list[mx.array]:
         return self.w1.parameters() + self.w2.parameters()
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.w2(clamped_relu2(self.w1(x), self.clamp))
+        return self.w2(self.act(self.w1(x), self.clamp))
 
 
 class LatentMoE:
@@ -728,6 +739,9 @@ class Layer:
         if self.linear:
             self.mixer.enable_kernels()
         if isinstance(self.ffn, LatentMoE):
+            self.ffn.enable_kernels()
+            self.ffn.shared.enable_kernels()
+        elif self.ffn is not None:
             self.ffn.enable_kernels()
         if not self.linear:
             self.mixer.enable_kernels()
