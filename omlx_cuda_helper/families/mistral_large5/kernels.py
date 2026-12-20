@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from ..qwen4_exp.hip import available
+from ..qwen4_exp.hip import _HEADER, available
+from ..qwen4_exp.kernels import expert_offsets
 
-__all__ = ["available", "gdp", "gdp_fits"]
+__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits"]
 
 
 # The Gated DeltaProduct recurrence: one lane owns one value row of a head and
@@ -134,3 +135,204 @@ def gdp(q, k, v, g, beta, state):
         output_shapes=[(b, t, h, dv), (b, h, dv, dk)],
         output_dtypes=[mx.float32, mx.float32],
     )
+
+
+# MXFP4 codes as WMMA operands: an e2m1 value doubled is a small integer
+# (0, 1, 2, 3, 4, 6, 8, 12), exact in bf16, so a group of 32 inputs sums
+# against the codes and takes its power-of-two scale (E8M0, halved) once.
+# One byte permute looks up four magnitudes; the sign goes to bit 15.
+_FP4_HEADER = """
+__device__ __forceinline__ v16s fn_fp4(const unsigned* p) {
+  union { v16s f; unsigned u[8]; } c;
+#pragma unroll
+  for (int word = 0; word < 2; ++word) {
+    const unsigned x = p[word];
+    const unsigned lo = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, x & 0x07070707u);
+    const unsigned hi = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, (x >> 4) & 0x07070707u);
+    const unsigned slo = x & 0x08080808u, shi = (x >> 4) & 0x08080808u;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+      const float a = (float)((lo >> (8 * d)) & 0xffu);
+      const float b = (float)((hi >> (8 * d)) & 0xffu);
+      const unsigned pair = __builtin_amdgcn_perm(
+          __builtin_bit_cast(unsigned, b), __builtin_bit_cast(unsigned, a), 0x07060302u);
+      c.u[4 * word + d] = pair | (((slo >> (8 * d + 3)) & 1u) << 15) |
+                          (((shi >> (8 * d + 3)) & 1u) << 31);
+    }
+  }
+  return c.f;
+}
+// An E8M0 exponent as a float scale, halved for the doubled codes.
+__device__ __forceinline__ float fn_e8m0_half(unsigned e) {
+  const unsigned bits = e == 0 ? 0x00400000u : (e == 255 ? 0x7fc00000u : e << 23);
+  return __builtin_bit_cast(float, bits) * 0.5f;
+}
+"""
+
+# Up to 16 * TILES routes of one expert per workgroup, staged 64 inputs at a
+# time in LDS; each of the eight waves decodes its 16 bank rows once a step
+# and runs them over every 16-route tile. ACT applies the clamped squared
+# ReLU with the host's roundings: product, clamp and square each round.
+_EXPERTS_FP4 = r"""
+constexpr int STAGES = K / 64, GROUPS = K / 32, PAD = 72, ROWS = TILES * 16;
+__shared__ __attribute__((aligned(16))) unsigned short panel[ROWS * PAD];
+const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+const int sub = lane & 15, half = lane >> 4;
+const int e = blockIdx.z;
+const int begin = offsets[e], end = offsets[e + 1];
+const int r0 = begin + blockIdx.x * ROWS;
+if (r0 >= end) return;
+const int live = end - r0 < ROWS ? end - r0 : ROWS;
+const int frags = (live + 15) / 16;
+const int base = blockIdx.y * 128 + wave * 16;
+const int mine = base + sub;
+const unsigned* wp = w + ((size_t(e) * (N / 16) + mine / 16) * (K / 16)) * 32 + (mine % 16) * 2;
+int rid[ROWS / 32];
+#pragma unroll
+for (int j = 0; j < ROWS / 32; ++j) {
+  const int row = (t + 256 * j) >> 3;
+  const int at = r0 + (row < live ? row : live - 1);
+  rid[j] = GATHER ? (int)src[at] : at;
+}
+v8f acc[TILES];
+#pragma unroll
+for (int f = 0; f < TILES; ++f) acc[f] = (v8f){};
+
+for (int g = 0; g < STAGES; ++g) {
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < ROWS / 32; ++j) {
+    const int v = t + 256 * j, row = v >> 3, col = (v & 7) * 8;
+    v4u raw = (v4u){};
+    if (row < live) raw = *reinterpret_cast<const v4u_any*>(x + size_t(rid[j]) * K + g * 64 + col);
+    *reinterpret_cast<v4u*>(panel + row * PAD + col) = raw;
+  }
+  v16s codes[4];
+#pragma unroll
+  for (int ks = 0; ks < 4; ++ks) codes[ks] = fn_fp4(wp + (g * 4 + ks) * 32);
+  float scale[2][8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int r = base + 2 * i + half;
+    const unsigned char* sp = sb + ((size_t(e) * (N / 16) + r / 16) * GROUPS + 2 * g) * 16 + r % 16;
+    scale[0][i] = fn_e8m0_half(sp[0]);
+    scale[1][i] = fn_e8m0_half(sp[16]);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int f = 0; f < TILES; ++f) {
+    if (f >= frags) break;
+    const unsigned short* ap = panel + (f * 16 + sub) * PAD;
+    v8f p[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      p[h] = (v8f){};
+#pragma unroll
+      for (int ks = 2 * h; ks < 2 * h + 2; ++ks) {
+        union { v16s f; v4u u[2]; } a;
+        a.u[0] = *reinterpret_cast<const v4u*>(ap + ks * 16);
+        a.u[1] = *reinterpret_cast<const v4u*>(ap + ks * 16 + 8);
+        p[h] = fn_wmma(codes[ks], a.f, p[h]);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      acc[f][i] = __builtin_fmaf(scale[0][i], p[0][i], __builtin_fmaf(scale[1][i], p[1][i], acc[f][i]));
+  }
+}
+#pragma unroll
+for (int f = 0; f < TILES; ++f) {
+  const int row = f * 16 + sub;
+  if (row >= live) break;
+  unsigned short* out = reinterpret_cast<unsigned short*>(y) + size_t(r0 + row) * N;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v = acc[f][i];
+    if (ACT) {
+      const float z = fn_float(fn_bf16(v));
+      const float c = fn_float(fn_bf16(CLAMP * tanhf(z / CLAMP)));
+      const float r = c > 0.0f ? c : 0.0f;
+      v = r * r;
+    }
+    out[base + 2 * i + half] = (unsigned short)fn_bf16(v);
+  }
+}
+"""
+
+_FP4_KERNELS: dict = {}
+
+
+def fp4_fits(bank: tuple, inputs: int) -> bool:
+    weight, scales, quant = bank
+    return (
+        quant is not None
+        and quant.get("mode") == "mxfp4"
+        and quant.get("group_size") == 32
+        and scales is not None
+        and scales.dtype == mx.uint8
+        and weight.dtype == mx.uint32
+        and inputs % 64 == 0
+        and weight.shape[1] % 128 == 0
+    )
+
+
+def fp4_bank(bank: tuple) -> tuple[mx.array, mx.array]:
+    """(codes [E, N / 16, K / 16, 16, 2], scales [E, N / 16, K / 32, 16]) in
+    the order a wave reads them."""
+    weight, scales, _ = bank
+    count, width, words = weight.shape
+    inputs = words * 8
+    codes = weight.reshape(count, width // 16, 16, inputs // 16, 2)
+    scales = scales.reshape(count, width // 16, 16, inputs // 32)
+    return (
+        mx.contiguous(codes.transpose(0, 1, 3, 2, 4)),
+        mx.contiguous(scales.transpose(0, 1, 3, 2)),
+    )
+
+
+def fp4_experts(
+    x: mx.array,
+    bank: tuple[mx.array, mx.array],
+    offsets: mx.array,
+    src: mx.array | None,
+    act: float | None,
+    tiles: int = 4,
+) -> mx.array:
+    """Rows of ``x`` [n, K] bf16 through each route's expert: [routes, N].
+
+    Routes are sorted by expert and ``offsets`` [experts + 1] bounds each
+    expert's routes; route r reads row ``src[r]`` of ``x`` (row r without
+    ``src``). ``act`` is the clamp of the squared ReLU applied after.
+    """
+    codes, scales = bank
+    count, width, inputs = codes.shape[0], codes.shape[1] * 16, codes.shape[2] * 16
+    key = (act, tiles)
+    kernel = _FP4_KERNELS.get(key)
+    if kernel is None:
+        source = _EXPERTS_FP4.replace("CLAMP", f"{float(act or 1.0)!r}f")
+        kernel = _FP4_KERNELS[key] = mx.fast.cuda_kernel(
+            name=f"ml5_experts_fp4_{int(act is not None)}",
+            input_names=["x", "w", "sb", "offsets", "src"],
+            output_names=["y"],
+            source=source,
+            header=_HEADER + _FP4_HEADER,
+            shared_memory=16 * tiles * 72 * 2,
+        )
+    routes = x.shape[0] if src is None else src.shape[0]
+    rows = 16 * tiles
+    span = int(mx.max(offsets[1:] - offsets[:-1]).item())
+    panels = max(1, min((span + rows - 1) // rows, (routes + rows - 1) // rows))
+    return kernel(
+        inputs=[x, codes, scales, offsets, offsets if src is None else src],
+        template=[
+            ("K", inputs),
+            ("N", width),
+            ("ACT", int(act is not None)),
+            ("GATHER", int(src is not None)),
+            ("TILES", tiles),
+        ],
+        grid=(panels * 256, width // 128, count),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(routes, width)],
+        output_dtypes=[x.dtype],
+    )[0]

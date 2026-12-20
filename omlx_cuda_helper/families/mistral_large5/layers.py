@@ -16,6 +16,7 @@ import mlx.nn as nn
 
 from ... import checkpoint
 from ...tensors import Linear
+from ..qwen4_exp import kernels as qwen4_kernels
 from . import kernels
 
 logger = logging.getLogger(__name__)
@@ -323,35 +324,27 @@ class GDP:
         return self.out(self._gated_norm(y, gate))
 
 
-def _layer_norm(x: mx.array, w: Weights, name: str, eps: float) -> mx.array:
-    return mx.fast.layer_norm(x, w[f"{name}.weight"], w.get(f"{name}.bias"), eps)
-
-
 class Indexer:
     """The lightning indexer: each query row's top-k keys by ReLU-weighted scores."""
 
     def __init__(self, w: Weights, cfg: Config):
         self.cfg = cfg
-        self.w = w
+        self.q_norm = (w["indexer.q_input_norm.weight"], w.get("indexer.q_input_norm.bias"))
+        self.k_norm = (w["indexer.k_norm.weight"], w.get("indexer.k_norm.bias"))
         self.wq = w.linear("indexer.wq_b")
         self.wk = w.linear("indexer.wk")
         self.weights_proj = w.linear("indexer.weights_proj")
         self.scale = (cfg.index_dim**-0.5) * (cfg.index_heads**-0.5)
 
     def parameters(self) -> list[mx.array]:
-        norms = [
-            a
-            for n in ("indexer.q_input_norm", "indexer.k_norm")
-            for a in (self.w[f"{n}.weight"], self.w.get(f"{n}.bias"))
-            if a is not None
-        ]
+        norms = [a for a in (*self.q_norm, *self.k_norm) if a is not None]
         return norms + [
             a for lin in (self.wq, self.wk, self.weights_proj) for a in lin.parameters()
         ]
 
     def keys(self, x: mx.array) -> mx.array:
         batch, length, _ = x.shape
-        keys = _layer_norm(self.wk(x), self.w, "indexer.k_norm", self.cfg.index_eps)
+        keys = mx.fast.layer_norm(self.wk(x), *self.k_norm, self.cfg.index_eps)
         return keys.reshape(batch, 1, length, self.cfg.index_dim)
 
     def __call__(self, x: mx.array, keys: mx.array) -> mx.array | None:
@@ -360,7 +353,7 @@ class Indexer:
         total = keys.shape[2]
         if cfg.index_top_k >= total:
             return None
-        q = self.wq(_layer_norm(x, self.w, "indexer.q_input_norm", cfg.index_eps))
+        q = self.wq(mx.fast.layer_norm(x, *self.q_norm, cfg.index_eps))
         q = q.reshape(batch, length, cfg.index_heads, cfg.index_dim).transpose(0, 2, 1, 3)
         weights = self.weights_proj(x).astype(mx.float32) * self.scale
         offset = total - length
@@ -463,18 +456,49 @@ class LatentMoE:
 
     def __init__(self, w: Weights, cfg: Config):
         self.cfg = cfg
-        self.w = w
         self.gate = w.linear("mlp.gate", dtype=None)
         self.router_bias = w.get("mlp.router_biases")
         self.down = w.linear("mlp.routed_expert_down_proj")
         self.norm = w["mlp.routed_expert_norm.weight"]
         self.up = w.linear("mlp.routed_expert_up_proj")
         self.banks = [w.bank(f"mlp.switch_mlp.{n}") for n in ("w1", "w2")]
+        self.fp4: tuple | None = None
         self.shared = Dense(w, cfg, "mlp.shared_experts")
+
+    def enable_kernels(self) -> None:
+        """Take the HIP MXFP4 expert kernel if it gives what gather_qmm gives.
+
+        The banks are then held only in the order that kernel reads them.
+        """
+        first, second = self.banks
+        latent, inner = first[0].shape[2] * 8, second[0].shape[2] * 8
+        if not (
+            kernels.available()
+            and kernels.fp4_fits(first, latent)
+            and kernels.fp4_fits(second, inner)
+        ):
+            return
+        rows, count = 256, first[0].shape[0]
+        keys = mx.random.split(mx.random.key(11), 3)
+        x = mx.random.normal((1, rows, latent), key=keys[0]).astype(mx.bfloat16)
+        # One expert with more routes than a workgroup takes at once, the others few.
+        others = mx.random.randint(1, count, (1, rows, self.cfg.top_k - 1), key=keys[1])
+        chosen = mx.concatenate([mx.zeros((1, rows, 1), mx.int32), others], -1)
+        weights = mx.random.uniform(0.0, 1.0, chosen.shape, key=keys[2])
+        want = self.experts(x, chosen, weights)
+        self.fp4 = (kernels.fp4_bank(first), kernels.fp4_bank(second))
+        got = self.experts(x, chosen, weights)
+        mx.eval(want, got)
+        if qwen4_kernels.close(got, want, "MXFP4 expert"):
+            self.banks = None
+            mx.clear_cache()
+        else:
+            self.fp4 = None
 
     def parameters(self) -> list[mx.array]:
         own = [self.norm] + ([self.router_bias] if self.router_bias is not None else [])
-        banks = [a for bank in self.banks for a in bank[:2] if a is not None]
+        held = self.fp4 if self.banks is None else [bank[:2] for bank in self.banks]
+        banks = [a for bank in held for a in bank if a is not None]
         lins = [a for lin in (self.gate, self.down, self.up) for a in lin.parameters()]
         return own + banks + lins + self.shared.parameters()
 
@@ -519,10 +543,18 @@ class LatentMoE:
         k = chosen.shape[-1]
         flat = chosen.reshape(-1)
         order = mx.argsort(flat)
-        rows = x.reshape(-1, latent)[order // k][:, None]
         experts = flat[order]
-        h = clamped_relu2(self._bank(rows, self.banks[0], experts), self.cfg.clamp)
-        y = self._bank(h, self.banks[1], experts)[:, 0]
+        if self.fp4 is not None:
+            offsets = kernels.expert_offsets(experts.astype(mx.uint32), self.fp4[0][0].shape[0])
+            src = (order // k).astype(mx.uint32)
+            h = kernels.fp4_experts(
+                mx.contiguous(x.reshape(-1, latent)), self.fp4[0], offsets, src, self.cfg.clamp
+            )
+            y = kernels.fp4_experts(h, self.fp4[1], offsets, None, None)
+        else:
+            rows = x.reshape(-1, latent)[order // k][:, None]
+            h = clamped_relu2(self._bank(rows, self.banks[0], experts), self.cfg.clamp)
+            y = self._bank(h, self.banks[1], experts)[:, 0]
         y = y[mx.argsort(order)].reshape(batch, length, k, latent)
         return mx.sum(y * weights[..., None].astype(y.dtype), axis=-2)
 
@@ -538,7 +570,6 @@ class Layer:
 
     def __init__(self, w: Weights, cfg: Config, index: int):
         self.cfg = cfg
-        self.w = w
         self.linear = cfg.linear_kinds[index]
         self.mixer = (
             GDP(w.at("self_attn"), cfg)
@@ -555,14 +586,17 @@ class Layer:
             self.ffn_read = w["ffn_wide_residual.read_logit"]
             self.ffn_write = _write_gates(w, "ffn_wide_residual", cfg.max_forget)
             self.ffn = LatentMoE(w, cfg) if kind == "moe" else Dense(w, cfg, "mlp")
+        self.shortcut = None
+        if kind == "moe":
+            self.shortcut = (
+                w["mlp.shortcut_wide_residual.read_logit"],
+                w["mlp.shortcut_norm.weight"],
+            )
 
     def parameters(self) -> list[mx.array]:
         own = [self.input_norm, self.attn_read, *self.attn_write]
-        if isinstance(self.ffn, LatentMoE):
-            own += [
-                self.w["mlp.shortcut_wide_residual.read_logit"],
-                self.w["mlp.shortcut_norm.weight"],
-            ]
+        if self.shortcut is not None:
+            own += list(self.shortcut)
         if self.ffn is not None:
             own += [self.ffn_norm, self.ffn_read, *self.ffn_write]
             own += self.ffn.parameters()
@@ -571,22 +605,19 @@ class Layer:
     def enable_kernels(self) -> None:
         if self.linear:
             self.mixer.enable_kernels()
+        if isinstance(self.ffn, LatentMoE):
+            self.ffn.enable_kernels()
 
     def new_cache(self) -> GDPCache | KVCache:
         return GDPCache() if self.linear else KVCache()
 
     def __call__(self, streams, cache, top):
-        cfg, w = self.cfg, self.w
+        cfg = self.cfg
         mixer_in = wide_read(streams, self.attn_read, self.input_norm, cfg.eps)
         shortcut = None
-        if isinstance(self.ffn, LatentMoE):
+        if self.shortcut is not None:
             # The MoE shortcut reads the streams the mixer read.
-            shortcut = wide_read(
-                streams,
-                w["mlp.shortcut_wide_residual.read_logit"],
-                w["mlp.shortcut_norm.weight"],
-                cfg.eps,
-            )
+            shortcut = wide_read(streams, *self.shortcut, cfg.eps)
         if self.linear:
             out = self.mixer(mixer_in, cache)
         else:
