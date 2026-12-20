@@ -7,6 +7,7 @@ rounding points as their plain-ops paths, without the Metal kernels.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,9 @@ import mlx.nn as nn
 
 from ... import checkpoint
 from ...tensors import Linear
+from . import kernels
+
+logger = logging.getLogger(__name__)
 
 # Query rows a sparse attention or indexer step holds at once: the selected
 # keys of 128 rows are 128 MB at a top-k of 2048 and head dimension 256.
@@ -194,11 +198,20 @@ class KVCache:
         return [a for a in (self.keys, self.values, self.index) if a is not None]
 
 
+def gdp_inputs(q, k):
+    """q and k as the recurrence reads them: unit rows in float32, q scaled."""
+    q, k = q.astype(mx.float32), k.astype(mx.float32)
+    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * q.shape[-1] ** -0.5
+    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    return q, k
+
+
 def gdp_recurrence(q, k, v, g, beta, state):
     """The Gated DeltaProduct recurrence, one token at a time in float32.
 
-    q [B, L, H, Dk], k [B, L, H, M, Dk], v [B, L, H, M, Dv], g [B, L, H],
-    beta [B, L, H, M]; ``state`` [B, H, Dv, Dk]. Returns (y, state).
+    q [B, L, H, Dk] and k [B, L, H, M, Dk] from ``gdp_inputs``, v [B, L, H, M,
+    Dv], g [B, L, H], beta [B, L, H, M]; ``state`` [B, H, Dv, Dk]. Returns
+    (y float32, state).
     """
     batch, length, heads, head_k = q.shape
     steps, head_v = k.shape[3], v.shape[-1]
@@ -207,10 +220,6 @@ def gdp_recurrence(q, k, v, g, beta, state):
         if state is None
         else state.astype(mx.float32)
     )
-    q = q.astype(mx.float32)
-    k = k.astype(mx.float32)
-    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * head_k**-0.5
-    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
     v, g, beta = (a.astype(mx.float32) for a in (v, g, beta))
     out = []
     for t in range(length):
@@ -241,6 +250,29 @@ class GDP:
         self.dt_bias = w["dt_bias"].astype(mx.float32)
         self.norm_weight = w["o_norm.weight"]
         self.out = w.linear("o_proj")
+        self.recurrence = gdp_recurrence
+
+    def enable_kernels(self) -> None:
+        """Take the HIP recurrence if it reproduces the reference."""
+        cfg = self.cfg
+        if not kernels.available() or not kernels.gdp_fits(cfg.k_dim, cfg.v_dim):
+            return
+        keys = mx.random.split(mx.random.key(5), 6)
+        shape = (1, 9, cfg.v_heads)
+        q, k = gdp_inputs(
+            mx.random.normal((*shape, cfg.k_dim), key=keys[0]),
+            mx.random.normal((*shape, cfg.householder, cfg.k_dim), key=keys[1]),
+        )
+        v = mx.random.normal((*shape, cfg.householder, cfg.v_dim), key=keys[2])
+        g = mx.random.uniform(0.5, 1.0, shape, key=keys[3])
+        beta = mx.random.uniform(0.0, 1.0, (*shape, cfg.householder), key=keys[4])
+        state = 0.1 * mx.random.normal((1, cfg.v_heads, cfg.v_dim, cfg.k_dim), key=keys[5])
+        want = gdp_recurrence(q, k, v, g, beta, state)
+        got = kernels.gdp(q, k, v, g, beta, state)
+        if all(mx.allclose(a, b, rtol=1e-4, atol=1e-5).item() for a, b in zip(got, want)):
+            self.recurrence = kernels.gdp
+        else:
+            logger.warning("GDP kernel differs from the reference; using the reference")
 
     def parameters(self) -> list[mx.array]:
         own = [self.conv_weight, self.a_log, self.dt_bias, self.norm_weight]
@@ -283,7 +315,10 @@ class GDP:
             log_decay = mx.maximum(log_decay, cfg.decay_floor)
         g = mx.exp(log_decay)
         beta = mx.sigmoid(beta_logits.astype(mx.float32))
-        y, cache.slots[1] = gdp_recurrence(q, k, v, g, beta, cache.slots[1])
+        q, k = gdp_inputs(q, k)
+        y, cache.slots[1] = self.recurrence(
+            mx.contiguous(q), mx.contiguous(k), mx.contiguous(v), g, beta, cache.slots[1]
+        )
         y = y.astype(x.dtype).reshape(batch, length, self.out_dim)
         return self.out(self._gated_norm(y, gate))
 
@@ -532,6 +567,10 @@ class Layer:
             own += [self.ffn_norm, self.ffn_read, *self.ffn_write]
             own += self.ffn.parameters()
         return own + self.mixer.parameters()
+
+    def enable_kernels(self) -> None:
+        if self.linear:
+            self.mixer.enable_kernels()
 
     def new_cache(self) -> GDPCache | KVCache:
         return GDPCache() if self.linear else KVCache()

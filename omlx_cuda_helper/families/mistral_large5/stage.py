@@ -85,7 +85,9 @@ class Stage:
 
     def add_layer(self) -> None:
         """Load the layer after the last one held, as the stage loaded it."""
-        self.layers.append(self._load_layer(self.last))
+        layer = self._load_layer(self.last)
+        layer.enable_kernels()
+        self.layers.append(layer)
         self.last += 1
 
     def new_job(self, layers: int) -> list:
@@ -111,7 +113,9 @@ class Stage:
         mx.eval([a for cache in job for a in cache.arrays()])
 
     def enable_kernels(self) -> None:
-        """No kernels yet: every layer runs on MLX ops."""
+        """Take the kernels whose results match the plain-ops reference."""
+        for layer in self.layers:
+            layer.enable_kernels()
 
     def _forward(self, job: list, streams: mx.array, top: mx.array | None):
         state: dict[str, mx.array] = {}
