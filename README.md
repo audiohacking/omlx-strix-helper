@@ -19,7 +19,7 @@ Prefill tok/s on a 64K-token prompt with an M3 Ultra (512 GB), oQ4e checkpoints.
 | Qwen3.8 Flash-Next | 1,376 | 2,187 | 2,715* | 3,928* |
 | Inkling 2 Mini | 1,433 | 2,541 | — | — |
 | Qwen4-35B-A3B | 2,768 | 4,357 | — | — |
-| Mistral 5 NemoChonk Nano | 1,137 | 1,767 | — | — |
+| Mistral 5 NemoChonk Nano | 1,137 | 2,047 | — | — |
 
 * The DGX Spark and RTX A6000 figures are from the [oMLX 0.8.0 release notes](https://github.com/jundot/omlx/releases/tag/v0.8.0)
 * The Strix Halo figures are over Thunderbolt
@@ -98,13 +98,13 @@ minutes before each run (sustained long prompts heat the M3 Ultra and slow it). 
 | 524,288 | 12 | 2,399 | 3,286 | 218.6 s → 159.6 s | 105 |
 
 Mistral 5 NemoChonk Nano (`NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`, text only, needs the fork), Lightning MTP on,
-long prompts of real source code, 512 generated tokens, the Mac idle for 5 minutes before each run. The Halo takes 18 of
+long prompts of real source code, 512 generated tokens, the Mac idle for 5 minutes before each run. The Halo takes 20 of
 40 layers:
 
 | Prompt | M3 Ultra alone | + Strix Halo | Time to first token | Decode tok/s |
 | ---: | ---: | ---: | ---: | ---: |
-| 65,536 | 1,137 | 1,767 | 57.5 s → 37.0 s | 72 |
-| 131,072 | 985 | 1,592 | 133.0 s → 82.2 s | 66 |
+| 65,536 | 1,137 | 2,047 | 57.5 s → 32.0 s | 77 |
+| 131,072 | 985 | 1,759 | 133.0 s → 74.4 s | 66 |
 
 Qwen4-35B-A3B oQ4h (oQh version 1: routed experts in 4- and 5-bit codes, groups of 128, Hadamard-rotated
 inputs), DFlash2 draft, 12 of 40 layers on the Halo, 512 generated tokens, the Mac idle for 5 minutes before each run:
@@ -140,7 +140,7 @@ inputs), DFlash2 draft, 12 of 40 layers on the Halo, 512 generated tokens, the M
 
 `NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (needs the fork):
 
-- Prefill helper: the paired Halo, layer count **18** of 40.
+- Prefill helper: the paired Halo, layer count **20** of 40.
 - MTP on (Lightning MTP, adaptive depth). Memory Saving: skip the vision encoder for text-only use. Other settings at
   their defaults.
 
@@ -219,7 +219,8 @@ On the Radeon, every kernel is checked against the plain MLX ops when a model lo
 
 **Mistral 5 NemoChonk**
 
-- **GDP layers**: the Gated DeltaProduct recurrence in one HIP launch per layer, each value row's state in a lane's registers, three Householder substeps per token.
+- **GDP layers**: the Gated DeltaProduct recurrence in one HIP launch per layer, each value row's state in a lane's registers, three Householder substeps per token. The causal conv with its SiLU and the q/k norms are one kernel each.
+- **Residual streams**: the read (stream mix and RMS norm) and the write (retention and gated update) are one pass each.
 - **Experts**: the routed MXFP4 experts through the same LDS-staged WMMA kernel as Qwen4's. A doubled e2m1 value is a small integer, exact in bf16, so each group of 32 inputs takes its power-of-two scale once.
 - **Sparse attention**: one query row's 16 heads fill a WMMA tile over the row's 2,048 selected keys. The indexer scores keys in one fused kernel and picks each row's top 2,048 by radix select, from bf16 scores as the Mac picks them.
 
