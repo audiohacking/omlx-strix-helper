@@ -11,7 +11,7 @@ import mlx.core as mx
 from ..qwen4_exp.hip import _HEADER, available
 from ..qwen4_exp.kernels import expert_offsets
 
-__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits", "index_scores", "sparse_attention", "sparse_fits", "top_k"]
+__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_conv", "gdp_fits", "gdp_norm", "index_scores", "sparse_attention", "sparse_fits", "top_k", "wide_fits", "wide_read", "wide_write"]
 
 
 # The Gated DeltaProduct recurrence: one lane owns one value row of a head and
@@ -670,3 +670,214 @@ def top_k(scores: mx.array, k: int) -> mx.array:
         output_shapes=[(rows, k)],
         output_dtypes=[mx.int32],
     )[0]
+
+
+# The residual streams read into one block input and written back, one pass
+# each, with the host's roundings: the read gates round to bf16, the mix adds
+# the streams in float32 and rounds, and the RMS norm scales in float32; the
+# write keeps each stream's retention and adds the gated update in float32.
+# The header keeps products and sums apart, as the ops round them.
+_WIDE_READ = r"""
+constexpr int PER = HIDDEN / 256;
+__shared__ float part[8];
+const int t = threadIdx.x, row = blockIdx.x;
+const hip_bfloat16* s = streams + size_t(row) * S * HIDDEN;
+float f[S];
+#pragma unroll
+for (int j = 0; j < S; ++j) f[j] = static_cast<float>(hip_bfloat16(1.0f / (1.0f + expf(-logit[j]))));
+float mix[PER];
+float sq = 0.0f;
+#pragma unroll
+for (int e = 0; e < PER; ++e) {
+  const int d = t + 256 * e;
+  float acc = static_cast<float>(s[d]) * f[0];
+#pragma unroll
+  for (int j = 1; j < S; ++j) acc += static_cast<float>(s[j * HIDDEN + d]) * f[j];
+  mix[e] = static_cast<float>(hip_bfloat16(acc));
+  sq += mix[e] * mix[e];
+}
+#pragma unroll
+for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o);
+if ((t & 31) == 0) part[t >> 5] = sq;
+__syncthreads();
+float total = 0.0f;
+#pragma unroll
+for (int w = 0; w < 8; ++w) total += part[w];
+const float inv = rsqrtf(total / HIDDEN + eps[0]);
+hip_bfloat16* o = out + size_t(row) * HIDDEN;
+#pragma unroll
+for (int e = 0; e < PER; ++e) {
+  const int d = t + 256 * e;
+  // As MLX's RMS norm: the normalized value rounds before the weight product.
+  o[d] = hip_bfloat16(static_cast<float>(weight[d]) * fn_round(mix[e] * inv));
+}
+"""
+
+_WIDE_WRITE = r"""
+const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+const size_t rows = streams_shape[1];
+const size_t row = i / HIDDEN, d = i % HIDDEN;
+if (row >= rows) return;
+const float u = static_cast<float>(update[row * HIDDEN + d]);
+#pragma unroll
+for (int j = 0; j < S; ++j) {
+  const size_t at = (row * S + j) * HIDDEN + d;
+  const float v = static_cast<float>(streams[at]) * retention[j] + u * write[j];
+  out[at] = hip_bfloat16(v);
+}
+"""
+
+_WIDE: dict = {}
+
+
+def wide_fits(hidden: int, dtype: mx.Dtype) -> bool:
+    return dtype == mx.bfloat16 and hidden % 256 == 0
+
+
+def wide_read(streams: mx.array, logit: mx.array, weight: mx.array, eps: float) -> mx.array:
+    """The streams [1, L, S, H] mixed by their read gates and RMS normalized."""
+    if "read" not in _WIDE:
+        _WIDE["read"] = mx.fast.cuda_kernel(
+            name="ml5_wide_read",
+            input_names=["streams", "logit", "weight", "eps"],
+            output_names=["out"],
+            source=_WIDE_READ,
+            header=_HEADER,
+        )
+    _, rows, count, hidden = streams.shape
+    return _WIDE["read"](
+        inputs=[streams, logit.astype(mx.float32), weight, mx.array([eps], mx.float32)],
+        template=[("S", count), ("HIDDEN", hidden)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, rows, hidden)],
+        output_dtypes=[streams.dtype],
+    )[0]
+
+
+def wide_write(streams: mx.array, update: mx.array, gates: tuple) -> mx.array:
+    """Every stream kept by its retention plus the update times its write gate."""
+    if "write" not in _WIDE:
+        _WIDE["write"] = mx.fast.cuda_kernel(
+            name="ml5_wide_write",
+            input_names=["streams", "update", "write", "retention"],
+            output_names=["out"],
+            source=_WIDE_WRITE,
+            header=_HEADER,
+        )
+    write, retention = gates
+    _, rows, count, hidden = streams.shape
+    threads = rows * hidden
+    return _WIDE["write"](
+        inputs=[streams, update, write, retention],
+        template=[("S", count), ("HIDDEN", hidden)],
+        grid=(-(-threads // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[streams.shape],
+        output_dtypes=[streams.dtype],
+    )[0]
+
+
+# The GDP causal conv and SiLU, as MLX rounds them: the four taps summed in
+# float32 and rounded, the sigmoid rounded, their product rounded. Input row
+# t + j of the conv is window row t + j for t + j < 3 and projection row
+# t + j - 3 after; the projection is read in place, C of its W columns.
+_GDP_CONV = r"""
+const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+const int L = proj_shape[1];
+const size_t row = i / C;
+const int c = int(i % C);
+if (row >= size_t(L)) return;
+float acc = 0.0f;
+#pragma unroll
+for (int j = 0; j < TAPS; ++j) {
+  const int at = int(row) + j;
+  const float x = at < TAPS - 1
+      ? static_cast<float>(window[size_t(at) * C + c])
+      : static_cast<float>(proj[size_t(at - (TAPS - 1)) * W + c]);
+  acc += x * static_cast<float>(weight[size_t(c) * TAPS + j]);
+}
+const float y = fn_round(acc);
+const float sig = fn_round(1.0f / (1.0f + expf(-y)));
+out[row * C + c] = hip_bfloat16(y * sig);
+"""
+
+# q and k heads of the conv output as unit rows in float32, q also scaled by
+# Dk^-0.5: one wave per head vector of Dk values.
+_GDP_NORM = r"""
+constexpr int PER = DK / 32;
+const int lane = threadIdx.x & 31;
+const size_t vec = size_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
+const int L = act_shape[1];
+const size_t total = size_t(L) * (QH + KH);
+if (vec >= total) return;
+const size_t row = vec / (QH + KH);
+const int h = int(vec % (QH + KH));
+const hip_bfloat16* src = act + row * C + size_t(h) * DK + lane * PER;
+float v[PER], ss = 0.0f;
+#pragma unroll
+for (int e = 0; e < PER; ++e) {
+  v[e] = static_cast<float>(src[e]);
+  ss += v[e] * v[e];
+}
+#pragma unroll
+for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
+const float inv = rsqrtf(ss + 1e-6f);
+if (h < QH) {
+  float* dst = q + (row * QH + h) * DK + lane * PER;
+#pragma unroll
+  for (int e = 0; e < PER; ++e) dst[e] = v[e] * inv * QSCALE;
+} else {
+  float* dst = k + (row * KH + (h - QH)) * DK + lane * PER;
+#pragma unroll
+  for (int e = 0; e < PER; ++e) dst[e] = v[e] * inv;
+}
+"""
+
+_GDP_PRE: dict = {}
+
+
+def gdp_conv(proj: mx.array, window: mx.array, weight: mx.array, channels: int) -> mx.array:
+    """SiLU of the causal conv over [window; proj[..., :channels]]: [1, L, channels]."""
+    if "conv" not in _GDP_PRE:
+        _GDP_PRE["conv"] = mx.fast.cuda_kernel(
+            name="ml5_gdp_conv",
+            input_names=["proj", "window", "weight"],
+            output_names=["out"],
+            source=_GDP_CONV,
+            header=_HEADER,
+        )
+    _, rows, width = proj.shape
+    taps = weight.shape[1]
+    threads = rows * channels
+    return _GDP_PRE["conv"](
+        inputs=[proj, window, weight],
+        template=[("C", channels), ("W", width), ("TAPS", taps)],
+        grid=(-(-threads // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, rows, channels)],
+        output_dtypes=[proj.dtype],
+    )[0]
+
+
+def gdp_norm(act: mx.array, q_heads: int, k_heads: int, head_k: int) -> tuple[mx.array, mx.array]:
+    """Unit q [1, L, q_heads, Dk] (scaled) and k [1, L, k_heads, Dk] in float32
+    from the first (q_heads + k_heads) * Dk columns of the conv output."""
+    key = (q_heads, k_heads, head_k)
+    if key not in _GDP_PRE:
+        _GDP_PRE[key] = mx.fast.cuda_kernel(
+            name="ml5_gdp_norm",
+            input_names=["act"],
+            output_names=["q", "k"],
+            source=_GDP_NORM.replace("QSCALE", f"{float(head_k) ** -0.5!r}f"),
+        )
+    _, rows, channels = act.shape
+    vectors = rows * (q_heads + k_heads)
+    return _GDP_PRE[key](
+        inputs=[act],
+        template=[("QH", q_heads), ("KH", k_heads), ("DK", head_k), ("C", channels)],
+        grid=(-(-vectors // 8) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, rows, q_heads, head_k), (1, rows, k_heads, head_k)],
+        output_dtypes=[mx.float32, mx.float32],
+    )

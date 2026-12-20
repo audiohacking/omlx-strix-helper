@@ -255,12 +255,24 @@ class GDP:
         self.norm_weight = w["o_norm.weight"]
         self.out = w.linear("o_proj")
         self.recurrence = gdp_recurrence
+        self.fused_pre = False
 
     def enable_kernels(self) -> None:
-        """Take the HIP recurrence if it reproduces the reference."""
+        """Take the HIP conv, norms and recurrence if they reproduce the ops."""
         cfg = self.cfg
         if not kernels.available() or not kernels.gdp_fits(cfg.k_dim, cfg.v_dim):
             return
+        keys = mx.random.split(mx.random.key(7), 2)
+        width = self.conv_dim + self.out_dim
+        proj = mx.random.normal((1, 37, width), key=keys[0]).astype(self.conv_weight.dtype)
+        window = mx.random.normal((1, cfg.conv - 1, self.conv_dim), key=keys[1]).astype(proj.dtype)
+        conv_input = mx.concatenate([window, proj[..., : self.conv_dim]], axis=1)
+        want = self._prework(proj, window, conv_input)
+        self.fused_pre = True
+        got = self._prework(proj, window, conv_input)
+        self.fused_pre = all(
+            qwen4_kernels.close(a, b, "GDP prework") for a, b in zip(got, want)
+        )
         keys = mx.random.split(mx.random.key(5), 6)
         shape = (1, 9, cfg.v_heads)
         q, k = gdp_inputs(
@@ -292,6 +304,27 @@ class GDP:
         normed = (groups * mx.rsqrt(var + self.cfg.eps)).reshape(shape)
         return (normed * self.norm_weight.astype(mx.float32)).astype(y.dtype)
 
+    def _prework(self, qkv_gate, window, conv_input):
+        """(q, k) as the recurrence reads them and v, from the projection."""
+        cfg = self.cfg
+        batch, length, _ = qkv_gate.shape
+        if self.fused_pre:
+            act = kernels.gdp_conv(qkv_gate, window, self.conv_weight, self.conv_dim)
+            q, k = kernels.gdp_norm(act, cfg.k_heads, cfg.k_heads * cfg.householder, cfg.k_dim)
+            k = k.reshape(batch, length, cfg.k_heads, cfg.householder, cfg.k_dim)
+        else:
+            act = nn.silu(mx.conv1d(conv_input, self.conv_weight, groups=self.conv_dim))
+            q, k = gdp_inputs(
+                act[..., : self.q_dim].reshape(batch, length, cfg.k_heads, cfg.k_dim),
+                act[..., self.q_dim : self.q_dim + self.k_dim].reshape(
+                    batch, length, cfg.k_heads, cfg.householder, cfg.k_dim
+                ),
+            )
+        v = act[..., self.q_dim + self.k_dim :].reshape(
+            batch, length, cfg.v_heads, cfg.householder, cfg.v_dim
+        )
+        return mx.contiguous(q), mx.contiguous(k), mx.contiguous(v)
+
     def __call__(self, x: mx.array, cache: GDPCache) -> mx.array:
         cfg = self.cfg
         batch, length, _ = x.shape
@@ -305,13 +338,14 @@ class GDP:
         window = cache.slots[0]
         if window is None:
             window = mx.zeros((batch, cfg.conv - 1, self.conv_dim), x.dtype)
-        conv_input = mx.concatenate([window, mixed], axis=1)
-        cache.slots[0] = mx.contiguous(conv_input[:, -(cfg.conv - 1) :, :])
-        mixed = nn.silu(mx.conv1d(conv_input, self.conv_weight, groups=self.conv_dim))
-        q, k, v = mx.split(mixed, [self.q_dim, self.q_dim + self.k_dim], axis=-1)
-        q = q.reshape(batch, length, cfg.k_heads, cfg.k_dim)
-        k = k.reshape(batch, length, cfg.k_heads, cfg.householder, cfg.k_dim)
-        v = v.reshape(batch, length, cfg.v_heads, cfg.householder, cfg.v_dim)
+        keep = cfg.conv - 1
+        conv_input = None
+        if not self.fused_pre or length < keep:
+            conv_input = mx.concatenate([window, mixed], axis=1)
+            cache.slots[0] = mx.contiguous(conv_input[:, -keep:, :])
+        else:
+            cache.slots[0] = mx.contiguous(mixed[:, -keep:, :])
+        q, k, v = self._prework(qkv_gate, window, conv_input)
         log_decay = -mx.exp(self.a_log) * nn.softplus(
             decay.astype(mx.float32) + self.dt_bias
         )
@@ -319,10 +353,7 @@ class GDP:
             log_decay = mx.maximum(log_decay, cfg.decay_floor)
         g = mx.exp(log_decay)
         beta = mx.sigmoid(beta_logits.astype(mx.float32))
-        q, k = gdp_inputs(q, k)
-        y, cache.slots[1] = self.recurrence(
-            mx.contiguous(q), mx.contiguous(k), mx.contiguous(v), g, beta, cache.slots[1]
-        )
+        y, cache.slots[1] = self.recurrence(q, k, v, g, beta, cache.slots[1])
         y = y.astype(x.dtype).reshape(batch, length, self.out_dim)
         return self.out(self._gated_norm(y, gate))
 
@@ -659,6 +690,7 @@ class Layer:
 
     def __init__(self, w: Weights, cfg: Config, index: int):
         self.cfg = cfg
+        self.read, self.write = wide_read, wide_write
         self.linear = cfg.linear_kinds[index]
         self.mixer = (
             GDP(w.at("self_attn"), cfg)
@@ -692,6 +724,7 @@ class Layer:
         return own + self.mixer.parameters()
 
     def enable_kernels(self) -> None:
+        self._take_wide()
         if self.linear:
             self.mixer.enable_kernels()
         if isinstance(self.ffn, LatentMoE):
@@ -699,23 +732,38 @@ class Layer:
         if not self.linear:
             self.mixer.enable_kernels()
 
+    def _take_wide(self) -> None:
+        """Take the fused stream read and write if they give the ops' rows."""
+        cfg, dtype = self.cfg, self.input_norm.dtype
+        if not (kernels.available() and kernels.wide_fits(cfg.hidden, dtype)):
+            return
+        keys = mx.random.split(mx.random.key(13), 2)
+        streams = mx.random.normal((1, 37, cfg.streams, cfg.hidden), key=keys[0]).astype(dtype)
+        update = mx.random.normal((1, 37, cfg.hidden), key=keys[1]).astype(dtype)
+        read = (streams, self.attn_read, self.input_norm, cfg.eps)
+        if qwen4_kernels.close(kernels.wide_read(*read), wide_read(*read), "Stream read"):
+            self.read = kernels.wide_read
+        write = (streams, update, self.attn_write)
+        if qwen4_kernels.close(kernels.wide_write(*write), wide_write(*write), "Stream write"):
+            self.write = kernels.wide_write
+
     def new_cache(self) -> GDPCache | KVCache:
         return GDPCache() if self.linear else KVCache()
 
     def __call__(self, streams, cache, top):
         cfg = self.cfg
-        mixer_in = wide_read(streams, self.attn_read, self.input_norm, cfg.eps)
+        mixer_in = self.read(streams, self.attn_read, self.input_norm, cfg.eps)
         shortcut = None
         if self.shortcut is not None:
             # The MoE shortcut reads the streams the mixer read.
-            shortcut = wide_read(streams, *self.shortcut, cfg.eps)
+            shortcut = self.read(streams, *self.shortcut, cfg.eps)
         if self.linear:
             out = self.mixer(mixer_in, cache)
         else:
             out, top = self.mixer(mixer_in, cache, top)
-        streams = wide_write(streams, out, self.attn_write)
+        streams = self.write(streams, out, self.attn_write)
         if self.ffn is None:
             return streams, top
-        ffn_in = wide_read(streams, self.ffn_read, self.ffn_norm, cfg.eps)
+        ffn_in = self.read(streams, self.ffn_read, self.ffn_norm, cfg.eps)
         out = self.ffn(ffn_in) if shortcut is None else self.ffn(ffn_in, shortcut)
-        return wide_write(streams, out, self.ffn_write), top
+        return self.write(streams, out, self.ffn_write), top
