@@ -7,7 +7,7 @@ A prefill accelerator for AMD Strix Halo that pairs with oMLX as a CUDA helper.
 
 oMLX can hand the front of a long prompt to a second machine while the Mac keeps decode, the KV cache, and the API. The oMLX 0.8.0 release does this with a DGX Spark or RTX A6000 GPUs. This helper puts a Strix Halo (Radeon 8060S, gfx1151) in the same seat. It speaks the same discovery, pairing, control, and data protocol, so the oMLX Cluster tab works with it as is.
 
-Status: alpha. Qwen3.8 27B, Qwen3.8 Flash-Next, Qwen4-35B-A3B and Inkling 2 have optimized kernels on the Radeon; the other families run on portable ops.
+Status: alpha. Qwen3.8 27B, Qwen3.8 Flash-Next, Qwen4-35B-A3B, Inkling 2 and Mistral 5 NemoChonk have optimized kernels on the Radeon; the other families run on portable ops.
 
 ## Results
 
@@ -19,6 +19,7 @@ Prefill tok/s on a 64K-token prompt with an M3 Ultra (512 GB), oQ4e checkpoints.
 | Qwen3.8 Flash-Next | 1,376 | 2,187 | 2,715* | 3,928* |
 | Inkling 2 Mini | 1,433 | 2,541 | — | — |
 | Qwen4-35B-A3B | 2,768 | 4,357 | — | — |
+| Mistral 5 NemoChonk Nano | 1,137 | 1,767 | — | — |
 
 * The DGX Spark and RTX A6000 figures are from the [oMLX 0.8.0 release notes](https://github.com/jundot/omlx/releases/tag/v0.8.0)
 * The Strix Halo figures are over Thunderbolt
@@ -96,6 +97,15 @@ minutes before each run (sustained long prompts heat the M3 Ultra and slow it). 
 | 262,144 | 16 | 2,580 | 3,800 | 101.6 s → 69.0 s | 95 |
 | 524,288 | 12 | 2,399 | 3,286 | 218.6 s → 159.6 s | 105 |
 
+Mistral 5 NemoChonk Nano (`NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`, text only, needs the fork), Lightning MTP on,
+long prompts of real source code, 512 generated tokens, the Mac idle for 5 minutes before each run. The Halo takes 18 of
+40 layers:
+
+| Prompt | M3 Ultra alone | + Strix Halo | Time to first token | Decode tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 65,536 | 1,137 | 1,767 | 57.5 s → 37.0 s | 72 |
+| 131,072 | 985 | 1,592 | 133.0 s → 82.2 s | 66 |
+
 Qwen4-35B-A3B oQ4h (oQh version 1: routed experts in 4- and 5-bit codes, groups of 128, Hadamard-rotated
 inputs), DFlash2 draft, 12 of 40 layers on the Halo, 512 generated tokens, the Mac idle for 5 minutes before each run:
 
@@ -128,6 +138,12 @@ inputs), DFlash2 draft, 12 of 40 layers on the Halo, 512 generated tokens, the M
   for long context), draft quantization 8-bit, MTP off (oMLX runs one speculative path). Trust remote code on. Other
   settings at their defaults.
 
+`NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (needs the fork):
+
+- Prefill helper: the paired Halo, layer count **18** of 40.
+- MTP on (Lightning MTP, adaptive depth). Memory Saving: skip the vision encoder for text-only use. Other settings at
+  their defaults.
+
 `Inkling-2-Mini-pi-oQ4e-mtp` (needs the fork). For coding agents, use
 [audiohacking/Inkling-2-Mini-pi-oQ4e-mtp](https://huggingface.co/audiohacking/Inkling-2-Mini-pi-oQ4e-mtp): Inkling 2
 Mini with the [pi coding-agent adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted) merged in, so it
@@ -153,6 +169,7 @@ The same families and contract versions as the CUDA helper.
 | DeepSeek V4.1 | `deepseek_v41` | Portable ops |
 | Inkling 2 Small | `inkling2` | Optimized kernels |
 | Inkling 2 Mini | `inkling2_loop` | Optimized kernels |
+| Mistral 5 NemoChonk | `mistral_large5` | Optimized kernels (this helper only; needs the fork) |
 
 Every family matches oMLX's recorded contract output on gfx1151. oQh checkpoints stay on the Mac, and checkpoints with 3-bit experts are not supported on the Halo yet. Inkling 2 Mini runs its middle layers three times per token; splitting it inside those repeats needs the [audiohacking/omlx](https://github.com/audiohacking/omlx) fork.
 
@@ -199,6 +216,12 @@ On the Radeon, every kernel is checked against the plain MLX ops when a model lo
 - **Experts**: gate, up, and SwiGLU in one launch and down in another, computed straight from the oQ4e codes with WMMA. A workgroup stages up to 64 routes of one expert in LDS, and each of its waves decodes its weight rows once per step for all of them. The expert banks are stored in the order the kernel reads them. The workgroup layout follows AMD's [Loom](https://github.com/ROCm/hrx-system) Qwen4 prefill programs (Apache-2.0).
 - **Sparse attention**: each query row attends to its 512 selected key blocks. Qwen4 takes two rows at a time: their 8 query heads each fill one WMMA tile, over the union of the two rows' blocks (neighbouring rows pick most of the same blocks), merged once by a separate kernel. The block selection keeps each row's scores in registers across several waves, so its cost stays low at long contexts.
 - **Hyper-connections**: fused norm, mix, and write kernels. Each dense linear is stored in whichever layout hipBLASLt multiplies faster for its shape.
+
+**Mistral 5 NemoChonk**
+
+- **GDP layers**: the Gated DeltaProduct recurrence in one HIP launch per layer, each value row's state in a lane's registers, three Householder substeps per token.
+- **Experts**: the routed MXFP4 experts through the same LDS-staged WMMA kernel as Qwen4's. A doubled e2m1 value is a small integer, exact in bf16, so each group of 32 inputs takes its power-of-two scale once.
+- **Sparse attention**: one query row's 16 heads fill a WMMA tile over the row's 2,048 selected keys. The indexer scores keys in one fused kernel and picks each row's top 2,048 by radix select, from bf16 scores as the Mac picks them.
 
 **Inkling 2 Mini**
 
