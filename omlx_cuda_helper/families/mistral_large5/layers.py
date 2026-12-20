@@ -1,0 +1,560 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Mistral 5 NemoChonk decoder layers on MLX ops.
+
+Each block mirrors oMLX's ``omlx/patches/mistral_large5`` modules: the same
+rounding points as their plain-ops paths, without the Metal kernels.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from ... import checkpoint
+from ...tensors import Linear
+
+# Query rows a sparse attention or indexer step holds at once: the selected
+# keys of 128 rows are 128 MB at a top-k of 2048 and head dimension 256.
+_ROWS = 128
+
+
+@dataclass(frozen=True)
+class Config:
+    hidden: int
+    vocab: int
+    eps: float
+    streams: int
+    max_forget: float
+    heads: int
+    head_dim: int
+    v_head_dim: int
+    linear_kinds: tuple[bool, ...]
+    ffn_kinds: tuple[str, ...]
+    indexers: tuple[bool, ...]
+    k_heads: int
+    v_heads: int
+    k_dim: int
+    v_dim: int
+    conv: int
+    householder: int
+    decay_floor: float | None
+    top_k: int
+    scaling: float
+    sigmoid: bool
+    normalize: bool
+    bias_on_logits: bool
+    clamp: float
+    index_top_k: int | None
+    index_heads: int
+    index_dim: int
+    index_eps: float
+
+    @classmethod
+    def from_text(cls, text: dict[str, Any]) -> "Config":
+        kinds = text["layer_types"]
+        pattern = text.get("index_topk_pattern") or [
+            "F" if kind == "full_attention" else "D" for kind in kinds
+        ]
+        top_k = text.get("index_topk")
+        indexers = tuple(
+            kind == "full_attention"
+            and top_k is not None
+            and (pattern[i] == "F" if i < len(pattern) else True)
+            for i, kind in enumerate(kinds)
+        )
+        return cls(
+            hidden=text["hidden_size"],
+            vocab=text["vocab_size"],
+            eps=text["rms_norm_eps"],
+            streams=text.get("num_residual_streams", 3),
+            max_forget=float(text.get("wide_residual_max_forget", 0.1)),
+            heads=text["num_attention_heads"],
+            head_dim=text["head_dim"],
+            v_head_dim=text.get("v_head_dim") or text["head_dim"],
+            linear_kinds=tuple(kind == "linear_attention" for kind in kinds),
+            ffn_kinds=tuple(text["ffn_layer_types"]),
+            indexers=indexers,
+            k_heads=text["linear_num_key_heads"],
+            v_heads=text["linear_num_value_heads"],
+            k_dim=text["linear_key_head_dim"],
+            v_dim=text["linear_value_head_dim"],
+            conv=text["linear_conv_kernel_dim"],
+            householder=text["linear_num_householder"],
+            decay_floor=text.get("linear_decay_lower_bound"),
+            top_k=text["num_experts_per_tok"],
+            scaling=float(text["routed_scaling_factor"]),
+            sigmoid=text.get("scoring_func", "sigmoid") == "sigmoid",
+            normalize=bool(text.get("norm_topk_prob", True)),
+            bias_on_logits=text.get("router_bias_space", "score") == "logit",
+            clamp=float(text.get("activation_tanh_clamp_scale", 16.0)),
+            index_top_k=top_k,
+            index_heads=text.get("index_n_heads", 4),
+            index_dim=text.get("index_head_dim", 128),
+            index_eps=text.get("indexer_norm_eps", 1e-6),
+        )
+
+
+class Weights:
+    """One layer's tensors by local name, with their checkpoint quantization."""
+
+    def __init__(self, raw: dict[str, mx.array], config: dict[str, Any], path: str):
+        self.raw, self.config, self.path = raw, config, path
+
+    def __getitem__(self, name: str) -> mx.array:
+        return self.raw[name]
+
+    def get(self, name: str) -> mx.array | None:
+        return self.raw.get(name)
+
+    def at(self, prefix: str) -> "Weights":
+        """The tensors under ``prefix.`` by their names below it."""
+        cut = len(prefix) + 1
+        raw = {n[cut:]: v for n, v in self.raw.items() if n.startswith(prefix + ".")}
+        return Weights(raw, self.config, f"{self.path}{prefix}.")
+
+    def linear(self, name: str, dtype: mx.Dtype | None = None) -> Linear:
+        quant = checkpoint.quantization(self.config, self.path + name)
+        return Linear(self.raw, name, quant, dtype=dtype)
+
+    def bank(self, name: str) -> tuple[mx.array, mx.array | None, dict | None]:
+        """A routed expert bank as stored: (weight, scales, quantization)."""
+        quant = checkpoint.quantization(self.config, self.path + name)
+        return self.raw[f"{name}.weight"], self.raw.get(f"{name}.scales"), quant
+
+
+def clamped_relu2(x: mx.array, clamp: float) -> mx.array:
+    clamped = (clamp * mx.tanh(x.astype(mx.float32) / clamp)).astype(x.dtype)
+    relu = mx.maximum(clamped, 0)
+    return relu * relu
+
+
+def wide_read(streams: mx.array, logit: mx.array, weight: mx.array, eps: float):
+    """The streams mixed by their read gates, then RMS normalized."""
+    factors = mx.sigmoid(logit.astype(mx.float32)).astype(streams.dtype)
+    mix = mx.sum(
+        streams.astype(mx.float32) * factors.astype(mx.float32)[None, None, :, None],
+        axis=-2,
+    ).astype(streams.dtype)
+    return mx.fast.rms_norm(mix, weight, eps)
+
+
+def wide_write(
+    streams: mx.array, update: mx.array, gates: tuple[mx.array, mx.array]
+) -> mx.array:
+    write, retention = gates
+    out = (
+        streams.astype(mx.float32) * retention[None, None, :, None]
+        + update.astype(mx.float32)[:, :, None, :] * write[None, None, :, None]
+    )
+    return out.astype(streams.dtype)
+
+
+def _write_gates(w: Weights, name: str, max_forget: float):
+    write = 2.0 * mx.sigmoid(w[f"{name}.write_logit"].astype(mx.float32))
+    retention = 1.0 - max_forget * mx.sigmoid(
+        -w[f"{name}.retention_logit"].astype(mx.float32)
+    )
+    return write, retention
+
+
+class GDPCache:
+    """A GDP layer's conv window and recurrent state."""
+
+    def __init__(self):
+        self.slots: list[mx.array | None] = [None, None]
+
+    def arrays(self) -> list[mx.array]:
+        return [a for a in self.slots if a is not None]
+
+
+class KVCache:
+    """A sparse layer's keys, values and indexer keys; ``appended`` holds the
+    rows the last chunk added."""
+
+    def __init__(self):
+        self.keys = self.values = self.index = None
+        self.appended: dict[str, mx.array] = {}
+
+    @staticmethod
+    def _join(old: mx.array | None, new: mx.array) -> mx.array:
+        return new if old is None else mx.concatenate([old, new], axis=2)
+
+    def append(self, keys: mx.array, values: mx.array, index: mx.array | None):
+        self.keys = self._join(self.keys, keys)
+        self.values = self._join(self.values, values)
+        self.appended = {"k": keys, "v": values}
+        if index is not None:
+            self.index = self._join(self.index, index)
+            self.appended["ik"] = index
+
+    def arrays(self) -> list[mx.array]:
+        return [a for a in (self.keys, self.values, self.index) if a is not None]
+
+
+def gdp_recurrence(q, k, v, g, beta, state):
+    """The Gated DeltaProduct recurrence, one token at a time in float32.
+
+    q [B, L, H, Dk], k [B, L, H, M, Dk], v [B, L, H, M, Dv], g [B, L, H],
+    beta [B, L, H, M]; ``state`` [B, H, Dv, Dk]. Returns (y, state).
+    """
+    batch, length, heads, head_k = q.shape
+    steps, head_v = k.shape[3], v.shape[-1]
+    s = (
+        mx.zeros((batch, heads, head_v, head_k), mx.float32)
+        if state is None
+        else state.astype(mx.float32)
+    )
+    q = q.astype(mx.float32)
+    k = k.astype(mx.float32)
+    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * head_k**-0.5
+    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    v, g, beta = (a.astype(mx.float32) for a in (v, g, beta))
+    out = []
+    for t in range(length):
+        s = s * g[:, t, :, None, None]
+        for m in range(steps):
+            km = k[:, t, :, m, :]
+            pred = mx.sum(s * km[:, :, None, :], axis=-1)
+            delta = beta[:, t, :, m][:, :, None] * (v[:, t, :, m, :] - pred)
+            s = s + delta[:, :, :, None] * km[:, :, None, :]
+        out.append(mx.sum(s * q[:, t, :, None, :], axis=-1))
+    return mx.stack(out, axis=1), s
+
+
+class GDP:
+    """Gated DeltaProduct linear attention."""
+
+    def __init__(self, w: Weights, cfg: Config):
+        self.cfg = cfg
+        self.q_dim = cfg.k_heads * cfg.k_dim
+        self.k_dim = cfg.k_heads * cfg.householder * cfg.k_dim
+        self.v_dim = cfg.v_heads * cfg.householder * cfg.v_dim
+        self.conv_dim = self.q_dim + self.k_dim + self.v_dim
+        self.out_dim = cfg.v_heads * cfg.v_dim
+        self.qkv_gate = w.linear("wqkv_gate")
+        self.decay_beta = w.linear("w_decay_beta")
+        self.conv_weight = w["conv1d.weight"]
+        self.a_log = w["A_log"].astype(mx.float32)
+        self.dt_bias = w["dt_bias"].astype(mx.float32)
+        self.norm_weight = w["o_norm.weight"]
+        self.out = w.linear("o_proj")
+
+    def parameters(self) -> list[mx.array]:
+        own = [self.conv_weight, self.a_log, self.dt_bias, self.norm_weight]
+        return own + [
+            a for lin in (self.qkv_gate, self.decay_beta, self.out) for a in lin.parameters()
+        ]
+
+    def _gated_norm(self, y: mx.array, gate: mx.array) -> mx.array:
+        shape = y.shape
+        yf = y.astype(mx.float32) * nn.silu(gate.astype(mx.float32))
+        groups = yf.reshape(*shape[:-1], -1, self.cfg.v_dim)
+        var = mx.mean(groups * groups, axis=-1, keepdims=True)
+        normed = (groups * mx.rsqrt(var + self.cfg.eps)).reshape(shape)
+        return (normed * self.norm_weight.astype(mx.float32)).astype(y.dtype)
+
+    def __call__(self, x: mx.array, cache: GDPCache) -> mx.array:
+        cfg = self.cfg
+        batch, length, _ = x.shape
+        qkv_gate = self.qkv_gate(x)
+        mixed, gate = qkv_gate[..., : self.conv_dim], qkv_gate[..., self.conv_dim :]
+        decay_beta = self.decay_beta(x)
+        decay = decay_beta[..., : cfg.v_heads]
+        beta_logits = decay_beta[..., cfg.v_heads :].reshape(
+            batch, length, cfg.v_heads, cfg.householder
+        )
+        window = cache.slots[0]
+        if window is None:
+            window = mx.zeros((batch, cfg.conv - 1, self.conv_dim), x.dtype)
+        conv_input = mx.concatenate([window, mixed], axis=1)
+        cache.slots[0] = mx.contiguous(conv_input[:, -(cfg.conv - 1) :, :])
+        mixed = nn.silu(mx.conv1d(conv_input, self.conv_weight, groups=self.conv_dim))
+        q, k, v = mx.split(mixed, [self.q_dim, self.q_dim + self.k_dim], axis=-1)
+        q = q.reshape(batch, length, cfg.k_heads, cfg.k_dim)
+        k = k.reshape(batch, length, cfg.k_heads, cfg.householder, cfg.k_dim)
+        v = v.reshape(batch, length, cfg.v_heads, cfg.householder, cfg.v_dim)
+        log_decay = -mx.exp(self.a_log) * nn.softplus(
+            decay.astype(mx.float32) + self.dt_bias
+        )
+        if cfg.decay_floor is not None:
+            log_decay = mx.maximum(log_decay, cfg.decay_floor)
+        g = mx.exp(log_decay)
+        beta = mx.sigmoid(beta_logits.astype(mx.float32))
+        y, cache.slots[1] = gdp_recurrence(q, k, v, g, beta, cache.slots[1])
+        y = y.astype(x.dtype).reshape(batch, length, self.out_dim)
+        return self.out(self._gated_norm(y, gate))
+
+
+def _layer_norm(x: mx.array, w: Weights, name: str, eps: float) -> mx.array:
+    return mx.fast.layer_norm(x, w[f"{name}.weight"], w.get(f"{name}.bias"), eps)
+
+
+class Indexer:
+    """The lightning indexer: each query row's top-k keys by ReLU-weighted scores."""
+
+    def __init__(self, w: Weights, cfg: Config):
+        self.cfg = cfg
+        self.w = w
+        self.wq = w.linear("indexer.wq_b")
+        self.wk = w.linear("indexer.wk")
+        self.weights_proj = w.linear("indexer.weights_proj")
+        self.scale = (cfg.index_dim**-0.5) * (cfg.index_heads**-0.5)
+
+    def parameters(self) -> list[mx.array]:
+        norms = [
+            a
+            for n in ("indexer.q_input_norm", "indexer.k_norm")
+            for a in (self.w[f"{n}.weight"], self.w.get(f"{n}.bias"))
+            if a is not None
+        ]
+        return norms + [
+            a for lin in (self.wq, self.wk, self.weights_proj) for a in lin.parameters()
+        ]
+
+    def keys(self, x: mx.array) -> mx.array:
+        batch, length, _ = x.shape
+        keys = _layer_norm(self.wk(x), self.w, "indexer.k_norm", self.cfg.index_eps)
+        return keys.reshape(batch, 1, length, self.cfg.index_dim)
+
+    def __call__(self, x: mx.array, keys: mx.array) -> mx.array | None:
+        cfg = self.cfg
+        batch, length, _ = x.shape
+        total = keys.shape[2]
+        if cfg.index_top_k >= total:
+            return None
+        q = self.wq(_layer_norm(x, self.w, "indexer.q_input_norm", cfg.index_eps))
+        q = q.reshape(batch, length, cfg.index_heads, cfg.index_dim).transpose(0, 2, 1, 3)
+        weights = self.weights_proj(x).astype(mx.float32) * self.scale
+        offset = total - length
+        picks = []
+        for lo in range(0, length, _ROWS):
+            hi = min(length, lo + _ROWS)
+            dots = (q[:, :, lo:hi] @ keys.swapaxes(-1, -2)).astype(mx.float32)
+            scores = mx.sum(
+                mx.maximum(dots, 0.0) * weights[:, lo:hi].transpose(0, 2, 1)[..., None],
+                axis=1,
+            )
+            rows = mx.arange(offset + lo, offset + hi, dtype=mx.int32)[None, :, None]
+            scores = mx.where(
+                mx.arange(total, dtype=mx.int32)[None, None, :] <= rows, scores, -mx.inf
+            )
+            top = mx.argpartition(-scores, kth=cfg.index_top_k - 1, axis=-1)
+            picks.append(top[..., : cfg.index_top_k].astype(mx.int32))
+            mx.eval(picks[-1])
+        return picks[0] if len(picks) == 1 else mx.concatenate(picks, axis=1)
+
+
+class Attention:
+    """NoPE multi-query attention, over each row's top-k keys when it has them."""
+
+    def __init__(self, w: Weights, cfg: Config, indexer: bool):
+        self.cfg = cfg
+        self.qkv = w.linear("qkv_proj")
+        self.out = w.linear("o_proj")
+        self.indexer = Indexer(w, cfg) if indexer else None
+        self.q_size = cfg.heads * cfg.head_dim
+        self.k_size = cfg.head_dim
+        self.scale = cfg.head_dim**-0.5
+
+    def parameters(self) -> list[mx.array]:
+        own = [a for lin in (self.qkv, self.out) for a in lin.parameters()]
+        return own + (self.indexer.parameters() if self.indexer else [])
+
+    def _sparse(self, q, keys, values, top):
+        """q [B, H, L, D] over keys [B, 1, T, D] at ``top`` [B, L, K]."""
+        batch, _, length, _ = q.shape
+        total = keys.shape[2]
+        rows = mx.arange(total - length, total, dtype=mx.int32)[None, :, None]
+        valid = top <= rows
+        flat_k, flat_v = keys[0, 0], values[0, 0]
+        outs = []
+        for lo in range(0, length, _ROWS):
+            hi = min(length, lo + _ROWS)
+            idx = top[0, lo:hi]
+            k_sel, v_sel = flat_k[idx], flat_v[idx]
+            q_c = q[0, :, lo:hi].transpose(1, 0, 2)
+            scores = (q_c @ k_sel.swapaxes(-1, -2)).astype(mx.float32) * self.scale
+            scores = mx.where(valid[0, lo:hi][:, None, :], scores, -mx.inf)
+            probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
+            outs.append((probs @ v_sel).transpose(1, 0, 2)[None])
+        return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+
+    def __call__(self, x: mx.array, cache: KVCache, shared: mx.array | None):
+        cfg = self.cfg
+        batch, length, _ = x.shape
+        qkv = self.qkv(x)
+        q, k, v = mx.split(qkv, [self.q_size, self.q_size + self.k_size], axis=-1)
+        q = q.reshape(batch, length, cfg.heads, cfg.head_dim).transpose(0, 2, 1, 3)
+        k = k.reshape(batch, length, 1, cfg.head_dim).transpose(0, 2, 1, 3)
+        v = v.reshape(batch, length, 1, cfg.v_head_dim).transpose(0, 2, 1, 3)
+        index_keys = self.indexer.keys(x) if self.indexer else None
+        cache.append(k, v, index_keys)
+        top = shared
+        if self.indexer is not None:
+            top = self.indexer(x, cache.index)
+        if top is not None:
+            out = self._sparse(q, cache.keys, cache.values, top)
+        else:
+            out = mx.fast.scaled_dot_product_attention(
+                q,
+                cache.keys,
+                cache.values,
+                scale=self.scale,
+                mask="causal" if length > 1 else None,
+            )
+        out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        return self.out(out), top
+
+
+class Dense:
+    """Non-gated FFN with the tanh-clamped squared ReLU."""
+
+    def __init__(self, w: Weights, cfg: Config, prefix: str):
+        self.clamp = cfg.clamp
+        self.w1, self.w2 = w.linear(f"{prefix}.w1"), w.linear(f"{prefix}.w2")
+
+    def parameters(self) -> list[mx.array]:
+        return self.w1.parameters() + self.w2.parameters()
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.w2(clamped_relu2(self.w1(x), self.clamp))
+
+
+class LatentMoE:
+    """Routed experts in a latent space, plus a shared expert on the FFN input."""
+
+    def __init__(self, w: Weights, cfg: Config):
+        self.cfg = cfg
+        self.w = w
+        self.gate = w.linear("mlp.gate", dtype=None)
+        self.router_bias = w.get("mlp.router_biases")
+        self.down = w.linear("mlp.routed_expert_down_proj")
+        self.norm = w["mlp.routed_expert_norm.weight"]
+        self.up = w.linear("mlp.routed_expert_up_proj")
+        self.banks = [w.bank(f"mlp.switch_mlp.{n}") for n in ("w1", "w2")]
+        self.shared = Dense(w, cfg, "mlp.shared_experts")
+
+    def parameters(self) -> list[mx.array]:
+        own = [self.norm] + ([self.router_bias] if self.router_bias is not None else [])
+        banks = [a for bank in self.banks for a in bank[:2] if a is not None]
+        lins = [a for lin in (self.gate, self.down, self.up) for a in lin.parameters()]
+        return own + banks + lins + self.shared.parameters()
+
+    def route(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        cfg = self.cfg
+        logits = self.gate(x).astype(mx.float32)
+        scores = mx.sigmoid(logits) if cfg.sigmoid else mx.softmax(logits, axis=-1)
+        keys = scores
+        if self.router_bias is not None:
+            keys = (logits if cfg.bias_on_logits else scores) + self.router_bias.astype(
+                mx.float32
+            )
+        chosen = mx.argpartition(-keys, kth=cfg.top_k - 1, axis=-1)[..., : cfg.top_k]
+        weights = mx.take_along_axis(scores, chosen, axis=-1)
+        if cfg.normalize:
+            weights = weights / mx.maximum(mx.sum(weights, axis=-1, keepdims=True), 1e-20)
+        return chosen, weights * cfg.scaling
+
+    @staticmethod
+    def _bank(x: mx.array, bank: tuple, experts: mx.array) -> mx.array:
+        weight, scales, quant = bank
+        if scales is None:
+            return mx.gather_mm(
+                x, weight.swapaxes(-1, -2), rhs_indices=experts, sorted_indices=True
+            )
+        return mx.gather_qmm(
+            x,
+            weight,
+            scales,
+            None,
+            rhs_indices=experts,
+            transpose=True,
+            group_size=quant["group_size"],
+            bits=quant["bits"],
+            mode=quant.get("mode", "affine"),
+            sorted_indices=True,
+        )
+
+    def experts(self, x: mx.array, chosen: mx.array, weights: mx.array) -> mx.array:
+        """Each row's expert outputs, weighted and summed: [B, L, latent]."""
+        batch, length, latent = x.shape
+        k = chosen.shape[-1]
+        flat = chosen.reshape(-1)
+        order = mx.argsort(flat)
+        rows = x.reshape(-1, latent)[order // k][:, None]
+        experts = flat[order]
+        h = clamped_relu2(self._bank(rows, self.banks[0], experts), self.cfg.clamp)
+        y = self._bank(h, self.banks[1], experts)[:, 0]
+        y = y[mx.argsort(order)].reshape(batch, length, k, latent)
+        return mx.sum(y * weights[..., None].astype(y.dtype), axis=-2)
+
+    def __call__(self, ffn_in: mx.array, shortcut_in: mx.array) -> mx.array:
+        chosen, weights = self.route(shortcut_in)
+        routed = self.experts(self.down(shortcut_in), chosen, weights)
+        routed = self.up(mx.fast.rms_norm(routed, self.norm, self.cfg.eps))
+        return routed + self.shared(ffn_in)
+
+
+class Layer:
+    """One block: a GDP or sparse attention mixer, then an optional FFN or MoE."""
+
+    def __init__(self, w: Weights, cfg: Config, index: int):
+        self.cfg = cfg
+        self.w = w
+        self.linear = cfg.linear_kinds[index]
+        self.mixer = (
+            GDP(w.at("self_attn"), cfg)
+            if self.linear
+            else Attention(w.at("self_attn"), cfg, cfg.indexers[index])
+        )
+        self.input_norm = w["input_layernorm.weight"]
+        self.attn_read = w["attention_wide_residual.read_logit"]
+        self.attn_write = _write_gates(w, "attention_wide_residual", cfg.max_forget)
+        kind = cfg.ffn_kinds[index]
+        self.ffn: Dense | LatentMoE | None = None
+        if kind != "none":
+            self.ffn_norm = w["post_attention_layernorm.weight"]
+            self.ffn_read = w["ffn_wide_residual.read_logit"]
+            self.ffn_write = _write_gates(w, "ffn_wide_residual", cfg.max_forget)
+            self.ffn = LatentMoE(w, cfg) if kind == "moe" else Dense(w, cfg, "mlp")
+
+    def parameters(self) -> list[mx.array]:
+        own = [self.input_norm, self.attn_read, *self.attn_write]
+        if isinstance(self.ffn, LatentMoE):
+            own += [
+                self.w["mlp.shortcut_wide_residual.read_logit"],
+                self.w["mlp.shortcut_norm.weight"],
+            ]
+        if self.ffn is not None:
+            own += [self.ffn_norm, self.ffn_read, *self.ffn_write]
+            own += self.ffn.parameters()
+        return own + self.mixer.parameters()
+
+    def new_cache(self) -> GDPCache | KVCache:
+        return GDPCache() if self.linear else KVCache()
+
+    def __call__(self, streams, cache, top):
+        cfg, w = self.cfg, self.w
+        mixer_in = wide_read(streams, self.attn_read, self.input_norm, cfg.eps)
+        shortcut = None
+        if isinstance(self.ffn, LatentMoE):
+            # The MoE shortcut reads the streams the mixer read.
+            shortcut = wide_read(
+                streams,
+                w["mlp.shortcut_wide_residual.read_logit"],
+                w["mlp.shortcut_norm.weight"],
+                cfg.eps,
+            )
+        if self.linear:
+            out = self.mixer(mixer_in, cache)
+        else:
+            out, top = self.mixer(mixer_in, cache, top)
+        streams = wide_write(streams, out, self.attn_write)
+        if self.ffn is None:
+            return streams, top
+        ffn_in = wide_read(streams, self.ffn_read, self.ffn_norm, cfg.eps)
+        out = self.ffn(ffn_in) if shortcut is None else self.ffn(ffn_in, shortcut)
+        return wide_write(streams, out, self.ffn_write), top

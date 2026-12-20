@@ -26,6 +26,7 @@ FAMILIES: dict[str, Family] = {
     "qwen4_exp": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=(1,)),
     "qwen4_moe": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=(1,)),
     "minimax_m3_vl": Family(1, "omlx_cuda_helper.families.minimax_m3_vl"),
+    "mistral_large5": Family(1, "omlx_cuda_helper.families.mistral_large5"),
     "glm5_next": Family(1, "omlx_cuda_helper.families.glm5_next"),
     "deepseek_v41": Family(1, "omlx_cuda_helper.families.deepseek_v41"),
     "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5"),
