@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 # Query rows a sparse attention or indexer step holds at once: the selected
 # keys of 128 rows are 128 MB at a top-k of 2048 and head dimension 256.
 _ROWS = 128
+# Query rows an indexer step scores with the kernels: their bf16 head dots at a
+# 128K-token past are 0.5 GB.
+_INDEX_ROWS = 512
 
 
 @dataclass(frozen=True)
@@ -350,9 +353,25 @@ class Indexer:
         got = self._scores(q, k, w, 263, fused=True)
         # Keys past a row are -inf in both; the rest compare as values.
         seen = mx.isfinite(want)
-        self.fused = mx.array_equal(seen, mx.isfinite(got)).item() and qwen4_kernels.close(
-            mx.where(seen, got, 0), mx.where(seen, want, 0), "Indexer score"
-        )
+        if not (
+            mx.array_equal(seen, mx.isfinite(got)).item()
+            and qwen4_kernels.close(
+                mx.where(seen, got, 0), mx.where(seen, want, 0), "Indexer score"
+            )
+        ):
+            return
+        # The selection: the scores it keeps, as a sorted list, are the
+        # reference's (ties at the cut may pick other keys of equal score).
+        top_k = min(self.cfg.index_top_k, 64)
+        scores = want
+        mine = kernels.top_k(scores, top_k)
+        theirs = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
+        kept = [mx.sort(mx.take_along_axis(scores, p, axis=-1), axis=-1) for p in (mine, theirs)]
+        self.fused = mx.array_equal(*kept).item() and mx.array_equal(
+            mine, mx.sort(mine, axis=-1)
+        ).item()
+        if not self.fused:
+            logger.warning("Indexer top-k kernel differs from argpartition; using the ops")
 
     def parameters(self) -> list[mx.array]:
         norms = [a for a in (*self.q_norm, *self.k_norm) if a is not None]
@@ -376,18 +395,23 @@ class Indexer:
         weights = self.weights_proj(x).astype(mx.float32) * self.scale
         offset = total - length
         picks = []
-        for lo in range(0, length, _ROWS):
-            hi = min(length, lo + _ROWS)
+        # The kernels select each row in its own workgroup: give them more rows.
+        step = _INDEX_ROWS if self.fused else _ROWS
+        for lo in range(0, length, step):
+            hi = min(length, lo + step)
             scores = self._scores(
                 q[:, :, lo:hi], keys, weights[:, lo:hi], offset + lo, self.fused
             )
-            top = mx.argpartition(-scores, kth=cfg.index_top_k - 1, axis=-1)
-            picks.append(top[..., : cfg.index_top_k].astype(mx.int32))
+            if self.fused:
+                picks.append(kernels.top_k(scores, cfg.index_top_k)[None])
+            else:
+                top = mx.argpartition(-scores, kth=cfg.index_top_k - 1, axis=-1)
+                picks.append(top[None, :, : cfg.index_top_k].astype(mx.int32))
             mx.eval(picks[-1])
         return picks[0] if len(picks) == 1 else mx.concatenate(picks, axis=1)
 
     def _scores(self, q, keys, weights, first: int, fused: bool) -> mx.array:
-        """Scores [1, rows, keys] of query rows that see keys up to ``first + row``.
+        """Scores [rows, keys] of query rows that see keys up to ``first + row``.
 
         As the host: head dots in the input dtype, their ReLU weighted and
         summed in float32, and a 16-bit model selects from scores rounded
@@ -395,16 +419,16 @@ class Indexer:
         """
         dots = q @ keys.swapaxes(-1, -2)
         if fused:
-            return kernels.index_scores(dots, weights, first)[None]
+            return kernels.index_scores(dots, weights, first)
         total = keys.shape[2]
         scores = mx.sum(
-            mx.maximum(dots.astype(mx.float32), 0.0)
-            * weights.transpose(0, 2, 1)[..., None],
-            axis=1,
+            mx.maximum(dots[0].astype(mx.float32), 0.0)
+            * weights[0].transpose(1, 0)[..., None],
+            axis=0,
         )
-        rows = mx.arange(first, first + q.shape[2], dtype=mx.int32)[None, :, None]
+        rows = mx.arange(first, first + q.shape[2], dtype=mx.int32)[:, None]
         scores = mx.where(
-            mx.arange(total, dtype=mx.int32)[None, None, :] <= rows, scores, -mx.inf
+            mx.arange(total, dtype=mx.int32)[None, :] <= rows, scores, -mx.inf
         )
         if q.dtype in (mx.bfloat16, mx.float16) and self.cfg.index_top_k in (512, 2048):
             scores = scores.astype(mx.bfloat16)

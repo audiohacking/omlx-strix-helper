@@ -11,7 +11,7 @@ import mlx.core as mx
 from ..qwen4_exp.hip import _HEADER, available
 from ..qwen4_exp.kernels import expert_offsets
 
-__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits", "index_scores", "sparse_attention", "sparse_fits"]
+__all__ = ["available", "expert_offsets", "fp4_bank", "fp4_experts", "fp4_fits", "gdp", "gdp_fits", "index_scores", "sparse_attention", "sparse_fits", "top_k"]
 
 
 # The Gated DeltaProduct recurrence: one lane owns one value row of a head and
@@ -545,3 +545,128 @@ def sparse_attention(
         output_dtypes=[q.dtype],
     )[0]
     return out.transpose(1, 0, 2)[None]
+
+
+# Top-k of a row of bf16 scores by radix select: the scores map to 16-bit keys
+# in score order and four passes of 4-bit digits find the k-th largest key,
+# counting in registers (bf16 scores crowd a few exponents, which serialized
+# shared-memory histogram atomics); one pass writes every index above it and
+# the first ties up to k, in index order. One 256-thread group a row.
+_TOPK = r"""
+constexpr int THREADS = 256, WAVES = THREADS / 32;
+__shared__ int counts[WAVES][16];
+__shared__ int wave_gt[WAVES], wave_eq[WAVES];
+__shared__ int chosen[2];
+const int t = threadIdx.x, lane = t & 31, wave = t >> 5, row = blockIdx.x;
+const int T = scores_shape[1];
+const unsigned short* s = reinterpret_cast<const unsigned short*>(scores) + size_t(row) * T;
+auto key = [](unsigned short u) -> unsigned {
+  return (u & 0x8000u) ? (~u & 0xffffu) : (u | 0x8000u);
+};
+// Four digits of four bits, high to low: each thread counts its keys that
+// share the digits chosen so far in registers, the group adds the counts,
+// and the digit holding the k-th largest key is kept.
+unsigned prefix = 0;
+int above = 0;
+#pragma unroll
+for (int shift = 12; shift >= 0; shift -= 4) {
+  int c[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) c[j] = 0;
+  for (int i = t; i < T; i += THREADS) {
+    const unsigned k = key(s[i]);
+    if ((k >> (shift + 4)) == (prefix >> (shift + 4))) {
+      const unsigned digit = (k >> shift) & 15u;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) c[j] += digit == (unsigned)j;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) c[j] += __shfl_xor(c[j], o);
+  }
+  if (lane < 16) {
+    int mine = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) mine = lane == j ? c[j] : mine;
+    counts[wave][lane] = mine;
+  }
+  __syncthreads();
+  if (t == 0) {
+    int d = 15, got = above;
+    for (; d > 0; --d) {
+      int total = 0;
+      for (int w = 0; w < WAVES; ++w) total += counts[w][d];
+      if (got + total >= K) break;
+      got += total;
+    }
+    chosen[0] = d;
+    chosen[1] = got;
+  }
+  __syncthreads();
+  prefix |= (unsigned)chosen[0] << shift;
+  above = chosen[1];
+  __syncthreads();
+}
+const unsigned threshold = prefix;
+const int ties_needed = K - above;
+// Tiles of 256 keys in order: each kept key's place is the kept keys before
+// it, from wave ballots and the waves before; ties are kept first come.
+int* out = picks + size_t(row) * K;
+const unsigned below = (1u << lane) - 1u;
+int gt_done = 0, eq_done = 0;
+for (int base = 0; base < T; base += THREADS) {
+  const int i = base + t;
+  const unsigned k = i < T ? key(s[i]) : 0u;
+  const bool gt = i < T && k > threshold, eq = i < T && k == threshold;
+  const unsigned bgt = __builtin_amdgcn_ballot_w32(gt), beq = __builtin_amdgcn_ballot_w32(eq);
+  if (lane == 0) {
+    wave_gt[wave] = __builtin_popcount(bgt);
+    wave_eq[wave] = __builtin_popcount(beq);
+  }
+  __syncthreads();
+  int gt_before = gt_done, eq_before = eq_done, gt_tile = 0, eq_tile = 0;
+#pragma unroll
+  for (int w = 0; w < WAVES; ++w) {
+    if (w < wave) {
+      gt_before += wave_gt[w];
+      eq_before += wave_eq[w];
+    }
+    gt_tile += wave_gt[w];
+    eq_tile += wave_eq[w];
+  }
+  gt_before += __builtin_popcount(bgt & below);
+  eq_before += __builtin_popcount(beq & below);
+  const int ties_before = eq_before < ties_needed ? eq_before : ties_needed;
+  if (gt) out[gt_before + ties_before] = i;
+  if (eq && eq_before < ties_needed) out[gt_before + eq_before] = i;
+  gt_done += gt_tile;
+  eq_done += eq_tile;
+  __syncthreads();
+}
+"""
+
+_TOPK_KERNELS: dict = {}
+
+
+def top_k(scores: mx.array, k: int) -> mx.array:
+    """Indices [R, k] int32 of each row's k largest bf16 scores [R, T], in
+    index order; among equal scores at the cut, the first ones."""
+    kernel = _TOPK_KERNELS.get(k)
+    if kernel is None:
+        kernel = _TOPK_KERNELS[k] = mx.fast.cuda_kernel(
+            name="ml5_top_k",
+            input_names=["scores"],
+            output_names=["picks"],
+            source=_TOPK,
+        )
+    rows = scores.shape[0]
+    return kernel(
+        inputs=[scores],
+        template=[("K", k)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, k)],
+        output_dtypes=[mx.int32],
+    )[0]
