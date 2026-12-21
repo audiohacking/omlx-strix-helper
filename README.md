@@ -136,7 +136,9 @@ inputs), DFlash2 draft, 12 of 40 layers on the Halo, 512 generated tokens, the M
   faster (the Halo's share of the sparse attention grows faster with context than the Mac's).
 - DFlash on with [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (fine-tuned
   for long context), draft quantization 8-bit, MTP off (oMLX runs one speculative path). Trust remote code on. Other
-  settings at their defaults.
+  settings at their defaults. On the M3 Ultra, DFlash decodes faster than MTP at every length: explaining code,
+  156 / 140 / 122 / 103 tok/s at 8K / 64K / 256K / 700K tokens (MTP 145 / 127 / 119 / 94, plain decode
+  115 / 103 / 102 / 90); rewriting code from the context, 242 / 273 / 146 / 106 tok/s (MTP 230 / 251 / 144 / 106).
 
 `NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (needs the fork):
 
