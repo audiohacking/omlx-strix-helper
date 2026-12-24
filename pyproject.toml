@@ -11,7 +11,7 @@ license = {text = "Apache-2.0"}
 dependencies = [
     "numpy",
     "zeroconf>=0.131.0",
-    "tokenizers",
+    "tokenizers>=0.23.1,<0.24",
 ]
 
 [project.optional-dependencies]
