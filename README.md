@@ -71,10 +71,10 @@ podman run -d --name omlx-helper --restart unless-stopped \
 
 Host networking lets the Cluster tab find the helper. The volume holds its identity, its pairings, the model files oMLX copies over, and the kernel cache. Arguments after the image name go to `serve`, for example `--name halo` for the name shown in the Cluster tab. After an hour without a prompt the helper unloads the model and frees its GPU memory; the next long prompt on the Mac loads it again (it runs on the Mac while the model loads). `--idle-timeout SECONDS` changes the hour, `0` keeps the model loaded. This needs the oMLX fork from 9658c121 on.
 
-**2. On the Mac, run oMLX.** Use the [audiohacking/omlx](https://github.com/audiohacking/omlx) fork when the cable is Thunderbolt, and for Inkling 2 Mini; stock oMLX works over 10G for the other models.
+**2. On the Mac, run oMLX.** Use the [audiohacking/omlx-m3-ultra](https://github.com/audiohacking/omlx-m3-ultra) fork when the cable is Thunderbolt, and for Inkling 2 Mini; stock oMLX works over 10G for the other models.
 
 ```bash
-git clone https://github.com/audiohacking/omlx.git
+git clone https://github.com/audiohacking/omlx-m3-ultra.git
 cd omlx
 make install
 .venv/bin/omlx serve --host 0.0.0.0 --port 8000
@@ -173,13 +173,13 @@ The same families and contract versions as the CUDA helper.
 | Inkling 2 Mini | `inkling2_loop` | Optimized kernels |
 | Mistral 5 NemoChonk | `mistral_large5` | Optimized kernels (this helper only; needs the fork) |
 
-Every family matches oMLX's recorded contract output on gfx1151. oQh checkpoints stay on the Mac, and checkpoints with 3-bit experts are not supported on the Halo yet. Inkling 2 Mini runs its middle layers three times per token; splitting it inside those repeats needs the [audiohacking/omlx](https://github.com/audiohacking/omlx) fork.
+Every family matches oMLX's recorded contract output on gfx1151. oQh checkpoints stay on the Mac, and checkpoints with 3-bit experts are not supported on the Halo yet. Inkling 2 Mini runs its middle layers three times per token; splitting it inside those repeats needs the [audiohacking/omlx-m3-ultra](https://github.com/audiohacking/omlx-m3-ultra) fork.
 
 ## The cable
 
 **10 Gb, no patch.** A direct 10G cable, or both machines on a 10G switch. The port reports a media speed, so stock oMLX selects it. Use this when you have it.
 
-**Thunderbolt or USB, with the patch.** The Mac puts that port in a bridge, which has a link-local address and no media speed, so stock oMLX stays on gigabit. The [audiohacking/omlx](https://github.com/audiohacking/omlx) fork ranks the bridge by the speed the Halo reports, 80 Gbit/s. If a 10G path is also up, leave the bridge down: while the bridge answers, the fork prefers it.
+**Thunderbolt or USB, with the patch.** The Mac puts that port in a bridge, which has a link-local address and no media speed, so stock oMLX stays on gigabit. The [audiohacking/omlx-m3-ultra](https://github.com/audiohacking/omlx-m3-ultra) fork ranks the bridge by the speed the Halo reports, 80 Gbit/s. If a 10G path is also up, leave the bridge down: while the bridge answers, the fork prefers it.
 
 **1000 Mbit/s** in Check is the wrong cable. [DEMO.md](DEMO.md) has the diagram and the details.
 

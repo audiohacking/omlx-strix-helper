@@ -4,7 +4,7 @@ One Mac running oMLX and one Strix Halo running this helper. The Mac holds the w
 
 ## Machines
 
-- **Mac.** Apple silicon with enough memory for the model; the results in the README use an M3 Ultra with 512 GB. Run oMLX from the [audiohacking/omlx](https://github.com/audiohacking/omlx) fork when the cable is Thunderbolt (see below). Stock oMLX is fine on 10G.
+- **Mac.** Apple silicon with enough memory for the model; the results in the README use an M3 Ultra with 512 GB. Run oMLX from the [audiohacking/omlx-m3-ultra](https://github.com/audiohacking/omlx-m3-ultra) fork when the cable is Thunderbolt (see below). Stock oMLX is fine on 10G.
 - **Strix Halo.** Ryzen AI Max+ 395 with the Radeon 8060S (gfx1151), for example the Minisforum MS-S1 MAX. Keep the BIOS power mode on **Balanced**: Performance raises the power cap, and under sustained prefill the GPU can reach its thermal limit and slow down.
 
 ## The cable
